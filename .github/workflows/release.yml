@@ -15,11 +15,13 @@ permissions:
   contents: write
 
 jobs:
-  package:
-    name: package and upload
+  package-amd64:
+    name: package (linux/amd64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: install toolchain
         run: |
           sudo apt-get update
@@ -30,11 +32,167 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DMICRO_BUILD_TESTS=OFF \
-            -DMICRO_BUILD_BENCHMARKS=OFF
+            -DMICRO_BUILD_BENCHMARKS=OFF \
+            -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-amd64
       - name: build
         run: cmake --build build -j4
       - name: package
         run: cpack --config build/CPackConfig.cmake -B build/packages
+      - name: upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          find build/packages -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.tar.bz2' -o -name '*.tar.xz' -o -name '*.zip' -o -name '*.7z' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+
+  package-arm64:
+    name: package (linux/arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
+        with:
+          arch: aarch64
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          setup: |
+            apt-get update
+            apt-get install -y --no-install-recommends cmake g++ make rpm
+          run: |
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_BENCHMARKS=OFF \
+              -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-arm64
+            cmake --build build -j4
+            cpack --config build/CPackConfig.cmake -B build/packages
+      - name: upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          find build/packages -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.tar.bz2' -o -name '*.tar.xz' -o -name '*.zip' -o -name '*.7z' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+
+  package-armv7:
+    name: package (linux/armv7)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
+        with:
+          arch: armv7
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          setup: |
+            apt-get update
+            apt-get install -y --no-install-recommends cmake g++ make rpm
+          run: |
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_BENCHMARKS=OFF \
+              -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-armv7
+            cmake --build build -j4
+            cpack --config build/CPackConfig.cmake -B build/packages
+      - name: upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          find build/packages -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.tar.bz2' -o -name '*.tar.xz' -o -name '*.zip' -o -name '*.7z' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+
+  package-ppc64le:
+    name: package (linux/ppc64le)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
+        with:
+          arch: ppc64le
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          setup: |
+            apt-get update
+            apt-get install -y --no-install-recommends cmake g++ make rpm
+          run: |
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_BENCHMARKS=OFF \
+              -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-ppc64le
+            cmake --build build -j4
+            cpack --config build/CPackConfig.cmake -B build/packages
+      - name: upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          find build/packages -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.tar.bz2' -o -name '*.tar.xz' -o -name '*.zip' -o -name '*.7z' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+
+  package-s390x:
+    name: package (linux/s390x)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
+        with:
+          arch: s390x
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          setup: |
+            apt-get update
+            apt-get install -y --no-install-recommends cmake g++ make rpm
+          run: |
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_BENCHMARKS=OFF \
+              -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-s390x
+            cmake --build build -j4
+            cpack --config build/CPackConfig.cmake -B build/packages
+      - name: upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          find build/packages -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.tar.bz2' -o -name '*.tar.xz' -o -name '*.zip' -o -name '*.7z' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+
+  package-riscv64:
+    name: package (linux/riscv64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
+        with:
+          arch: riscv64
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          setup: |
+            apt-get update
+            apt-get install -y --no-install-recommends cmake g++ make rpm
+          run: |
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_BENCHMARKS=OFF \
+              -DCPACK_PACKAGE_FILE_NAME=micro-1.0.0-linux-riscv64
+            cmake --build build -j4
+            cpack --config build/CPackConfig.cmake -B build/packages
       - name: upload assets
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

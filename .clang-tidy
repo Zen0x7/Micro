@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 ---
 Checks: >
-  -*,
   bugprone-*,
   clang-analyzer-*,
   cppcoreguidelines-*,
@@ -9,6 +8,6 @@ Checks: >
   performance-*,
   portability-*,
   readability-*
-WarningsAsErrors: ''
+WarningsAsErrors: '*'
 HeaderFilterRegex: 'include/micro/.*'
 FormatStyle: file
