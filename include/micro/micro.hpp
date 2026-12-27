@@ -4,4 +4,4 @@
 
 #include <micro/version.hpp>
 
-#endif  // MICRO_MICRO_HPP
+#endif // MICRO_MICRO_HPP
