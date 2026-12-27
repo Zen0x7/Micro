@@ -1,0 +1,15 @@
+.idea/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Testing/
+*.o
+*.so
+*.so.*
+*.deb
+*.tar.gz
+*.tar.xz
+__pycache__/
+*.pyc
+.DS_Store
