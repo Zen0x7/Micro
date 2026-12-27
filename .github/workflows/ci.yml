@@ -239,9 +239,10 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
-              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
+            ctest --test-dir build --output-on-failure -j32
 
   build-multiarch:
     name: build (Release, ${{ matrix.arch }})
@@ -266,9 +267,10 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
+            ctest --test-dir build --output-on-failure -j32
             cmake --install build
 
   build-debug-multiarch:
@@ -294,9 +296,10 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
-              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
+            ctest --test-dir build --output-on-failure -j32
 
   build-multiarch:
     name: build (Release, ${{ matrix.arch }})
@@ -321,9 +324,10 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DMICRO_BUILD_TESTS=OFF \
+              -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
+            ctest --test-dir build --output-on-failure -j32
             cmake --install build
 
   build-debug-arm64:
