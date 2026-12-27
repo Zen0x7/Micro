@@ -10,20 +10,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(MICRO_BUILD_TESTS "Build the test suite" OFF)
 option(MICRO_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
 
-add_library(micro src/micro.cpp)
+add_library(micro STATIC src/micro.cpp)
+add_library(micro_shared SHARED src/micro.cpp)
+set_target_properties(micro_shared PROPERTIES OUTPUT_NAME micro)
 add_library(micro::micro ALIAS micro)
+add_library(micro::micro_shared ALIAS micro_shared)
+
+foreach(_t micro micro_shared)
+  target_include_directories(${_t}
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+      $<INSTALL_INTERFACE:include>
+  )
+endforeach()
 
 find_program(CLANG_TIDY_EXE NAMES clang-tidy)
 if(CLANG_TIDY_EXE)
   set_target_properties(micro PROPERTIES CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
 endif()
-
-target_include_directories(micro
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-)
 
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/micro/version.hpp.in
@@ -70,7 +75,7 @@ if(MICRO_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
 endif()
 
-install(TARGETS micro
+install(TARGETS micro micro_shared
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
