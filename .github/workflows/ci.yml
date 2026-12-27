@@ -155,5 +155,5 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >
-            -Dsonar.projectKey=microcpp
-            -Dsonar.organization=${{ github.repository_owner }}
+            -Dsonar.projectKey=Zen0x7_Micro
+            -Dsonar.organization=zen0x7
