@@ -4,6 +4,7 @@ name: release
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -33,4 +34,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" build/packages/* --clobber
+          find build/packages -type f -print0 | xargs -0 gh release upload "${{ github.event.release.tag_name }}" --clobber
