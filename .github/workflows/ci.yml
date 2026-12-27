@@ -256,7 +256,7 @@ jobs:
           dockerRunArgs: --user root
           install: |
             apt-get update
-            apt-get install -y --no-install-recommends clang cmake make
+            apt-get install -y --no-install-recommends g++ cmake make
           run: |
             case "${{ matrix.sanitizer }}" in
               address) flag="-fsanitize=address" ;;
@@ -266,7 +266,7 @@ jobs:
             esac
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="$flag -g -O1" \
               -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
