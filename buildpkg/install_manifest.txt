@@ -1,6 +1,0 @@
-/usr/lib/x86_64-linux-gnu/libmicro.a
-/usr/lib/x86_64-linux-gnu/libmicro.so
-/usr/include/micro/version.hpp.in
-/usr/include/micro/src.hpp
-/usr/include/micro/micro.hpp
-/usr/include/micro/version.hpp
