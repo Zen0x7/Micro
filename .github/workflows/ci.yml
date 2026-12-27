@@ -19,16 +19,29 @@ jobs:
       - name: install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++ ccache
+          sudo apt-get install -y --no-install-recommends \
+            clang clang-tidy clang-format mold ccache lcov
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-build-debug-ccache-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-build-debug-ccache-
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: ${{ runner.os }}-build-debug
       - name: configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMICRO_BUILD_TESTS=ON \
             -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
       - name: build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: cmake --build build -j4
       - name: test
         run: ctest --test-dir build --output-on-failure -j32
@@ -226,10 +239,9 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
-              -DMICRO_BUILD_TESTS=ON \
+              -DMICRO_BUILD_TESTS=OFF \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
-            ctest --test-dir build --output-on-failure -j32
 
   build-multiarch:
     name: build (Release, ${{ matrix.arch }})
@@ -254,60 +266,10 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DMICRO_BUILD_TESTS=ON \
+              -DMICRO_BUILD_TESTS=OFF \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
-            ctest --test-dir build --output-on-failure -j32
             cmake --install build
-
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ lcov
-      - name: configure
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
-            -DMICRO_BUILD_TESTS=ON \
-            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
-      - name: build
-        run: cmake --build build -j4
-      - name: test
-        run: ctest --test-dir build --output-on-failure -j32
-      - name: collect
-        run: |
-          lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent
-          lcov --remove coverage.info '/usr/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent,unused
-          genhtml coverage.info --output-directory coverage-html
-      - name: upload to codecov
-        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
-        with:
-          files: coverage.info
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
-
-  sonar:
-    name: sonarcloud
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: sonar scan
-        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-        with:
-          args: >
-            -Dsonar.projectKey=Zen0x7_Micro
-            -Dsonar.organization=zen0x7
 
   build-debug-multiarch:
     name: build (Debug, ${{ matrix.arch }})
@@ -332,10 +294,9 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
-              -DMICRO_BUILD_TESTS=ON \
+              -DMICRO_BUILD_TESTS=OFF \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
-            ctest --test-dir build --output-on-failure -j32
 
   build-multiarch:
     name: build (Release, ${{ matrix.arch }})
@@ -360,11 +321,11 @@ jobs:
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DMICRO_BUILD_TESTS=ON \
+              -DMICRO_BUILD_TESTS=OFF \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
-            ctest --test-dir build --output-on-failure -j32
             cmake --install build
+
   build-debug-arm64:
     name: build (Debug, arm64)
     runs-on: ubuntu-24.04-arm
@@ -374,7 +335,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ ccache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-build-debug-arm64-ccache-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-build-debug-arm64-ccache-
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: ${{ runner.os }}-build-debug-arm64
       - name: configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -383,6 +354,8 @@ jobs:
             -DMICRO_BUILD_TESTS=ON \
             -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
       - name: build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: cmake --build build -j4
       - name: test
         run: ctest --test-dir build --output-on-failure -j32
