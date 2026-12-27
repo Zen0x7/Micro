@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include <benchmark/benchmark.h>
-#include <micro/version.hpp>
+#include <micro/micro.hpp>
 
-static void BM_VersionMajor(benchmark::State& state)
+static void BM_GetVersion(benchmark::State& state)
 {
     for (auto _ : state)
     {
-        benchmark::DoNotOptimize(MICRO_MAJOR);
+        benchmark::DoNotOptimize(micro::get_version());
     }
 }
 
-BENCHMARK(BM_VersionMajor);
+BENCHMARK(BM_GetVersion);
 
 BENCHMARK_MAIN();
