@@ -10,7 +10,11 @@ Checks: >
   portability-*,
   readability-*,
   -modernize-use-trailing-return-type,
-  -readability-magic-numbers
+  -readability-magic-numbers,
+  -cppcoreguidelines-macro-to-enum,
+  -modernize-macro-to-enum,
+  -cppcoreguidelines-macro-usage,
+  -portability-avoid-pragma-once
 WarningsAsErrors: ''
-HeaderFilterRegex: '.*'
+HeaderFilterRegex: 'include/micro/.*'
 FormatStyle: file
