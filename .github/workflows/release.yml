@@ -56,7 +56,7 @@ jobs:
         with:
           arch: aarch64
           distro: ubuntu24.04
-          setup: |
+          install: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ make rpm
           run: |
@@ -86,7 +86,7 @@ jobs:
         with:
           arch: armv7
           distro: ubuntu24.04
-          setup: |
+          install: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ make rpm
           run: |
@@ -116,7 +116,7 @@ jobs:
         with:
           arch: ppc64le
           distro: ubuntu24.04
-          setup: |
+          install: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ make rpm
           run: |
@@ -146,7 +146,7 @@ jobs:
         with:
           arch: s390x
           distro: ubuntu24.04
-          setup: |
+          install: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ make rpm
           run: |
@@ -176,7 +176,7 @@ jobs:
         with:
           arch: riscv64
           distro: ubuntu24.04
-          setup: |
+          install: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ make rpm
           run: |
