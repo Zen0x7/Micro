@@ -1,0 +1,9 @@
+Architecture: amd64
+Description: micro C++23 library
+Maintainer: Ian Torres
+Package: micro
+Priority: optional
+Section: devel
+Version: 1.0.0
+Installed-Size: 37
+
