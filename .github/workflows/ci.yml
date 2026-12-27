@@ -195,6 +195,7 @@ jobs:
         with:
           arch: ${{ matrix.arch == 'amd64' && 'x86_64' || (matrix.arch == 'arm64' && 'aarch64' || matrix.arch) }}
           distro: ubuntu24.04
+          dockerRunArgs: --user root
           setup: |
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ ccache
@@ -222,6 +223,7 @@ jobs:
         with:
           arch: ${{ matrix.arch == 'amd64' && 'x86_64' || (matrix.arch == 'arm64' && 'aarch64' || matrix.arch) }}
           distro: ubuntu24.04
+          dockerRunArgs: --user root
           setup: |
             apt-get update
             apt-get install -y --no-install-recommends clang cmake
@@ -251,6 +253,7 @@ jobs:
         with:
           arch: ${{ matrix.arch == 'amd64' && 'x86_64' || (matrix.arch == 'arm64' && 'aarch64' || matrix.arch) }}
           distro: ubuntu24.04
+          dockerRunArgs: --user root
           setup: |
             apt-get update
             apt-get install -y --no-install-recommends clang cmake
