@@ -198,7 +198,7 @@ jobs:
           dockerRunArgs: --user root
           install: |
             apt-get update
-            apt-get install -y --no-install-recommends cmake g++ ccache make
+            apt-get install -y --no-install-recommends cmake g++ ccache make git
           run: |
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
@@ -226,7 +226,7 @@ jobs:
           dockerRunArgs: --user root
           install: |
             apt-get update
-            apt-get install -y --no-install-recommends clang cmake make
+            apt-get install -y --no-install-recommends clang cmake make git
           run: |
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
@@ -256,7 +256,7 @@ jobs:
           dockerRunArgs: --user root
           install: |
             apt-get update
-            apt-get install -y --no-install-recommends g++ cmake make
+            apt-get install -y --no-install-recommends g++ cmake make git
           run: |
             case "${{ matrix.sanitizer }}" in
               address) flag="-fsanitize=address" ;;
