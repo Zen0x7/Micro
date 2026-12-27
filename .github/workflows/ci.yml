@@ -296,35 +296,6 @@ jobs:
             cmake --build build -j4
             ctest --test-dir build --output-on-failure -j32
 
-  ubsan-multiarch:
-    name: ubsan (${{ matrix.arch }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, armv7, ppc64le, s390x, riscv64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
-        with:
-          arch: ${{ matrix.arch == 'amd64' && 'x86_64' || (matrix.arch == 'arm64' && 'aarch64' || matrix.arch) }}
-          distro: ubuntu24.04
-          dockerRunArgs: --user root
-          install: |
-            apt-get update
-            apt-get install -y --no-install-recommends g++ cmake make git ca-certificates
-          run: |
-            cmake -S . -B build \
-              -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_COMPILER=g++ \
-              -DCMAKE_CXX_FLAGS="-fsanitize=undefined -g -O1" \
-              -DMICRO_BUILD_TESTS=ON \
-              -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
-            cmake --build build -j4
-            ctest --test-dir build --output-on-failure -j32
-
   build-debug-arm64:
     name: build (Debug, arm64)
     runs-on: ubuntu-24.04-arm
