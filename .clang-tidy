@@ -8,9 +8,7 @@ Checks: >
   modernize-*,
   performance-*,
   portability-*,
-  readability-*,
-  -modernize-use-trailing-return-type,
-  -readability-magic-numbers
+  readability-*
 WarningsAsErrors: ''
 HeaderFilterRegex: 'include/micro/.*'
 FormatStyle: file
