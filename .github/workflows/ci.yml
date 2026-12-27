@@ -272,3 +272,109 @@ jobs:
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
             ctest --test-dir build --output-on-failure -j32
+
+  build-debug-arm64:
+    name: build (Debug, arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ ccache
+      - name: configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DMICRO_BUILD_TESTS=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+      - name: build
+        run: cmake --build build -j4
+      - name: test
+        run: ctest --test-dir build --output-on-failure -j32
+
+  build-arm64:
+    name: build (Release, arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang clang-tidy clang-format mold ccache lcov
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-build-arm64-ccache-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-build-arm64-ccache-
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: ${{ runner.os }}-build-arm64
+      - name: configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=mold" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=mold" \
+            -DMICRO_BUILD_TESTS=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+      - name: build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: cmake --build build -j4
+      - name: test
+        run: ctest --test-dir build --output-on-failure -j32
+      - name: install
+        run: cmake --install build
+
+  sanitizer-arm64:
+    name: sanitizer (arm64, ${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread, leak, undefined]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang ccache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-sanitizer-arm64-${{ matrix.sanitizer }}-ccache-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-sanitizer-arm64-${{ matrix.sanitizer }}-ccache-
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: ${{ runner.os }}-sanitizer-arm64-${{ matrix.sanitizer }}
+      - name: configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          case "${{ matrix.sanitizer }}" in
+            address) flag="-fsanitize=address" ;;
+            thread) flag="-fsanitize=thread" ;;
+            leak) flag="-fsanitize=leak" ;;
+            undefined) flag="-fsanitize=undefined" ;;
+          esac
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="$flag -g -O1" \
+            -DMICRO_BUILD_TESTS=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+      - name: build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: cmake --build build -j4
+      - name: test
+        run: ctest --test-dir build --output-on-failure -j32
