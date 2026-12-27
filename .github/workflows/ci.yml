@@ -155,7 +155,7 @@ jobs:
       - name: collect
         run: |
           lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent
-          lcov --remove coverage.info '/usr/*' '*/build/_deps/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent
+          lcov --remove coverage.info '/usr/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent,unused
           genhtml coverage.info --output-directory coverage-html
       - name: upload to codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
