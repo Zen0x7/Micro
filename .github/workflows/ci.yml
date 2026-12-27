@@ -11,6 +11,28 @@ permissions:
   contents: read
 
 jobs:
+  build-debug:
+    name: build (Debug)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ ccache
+      - name: configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DMICRO_BUILD_TESTS=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+      - name: build
+        run: cmake --build build -j4
+      - name: test
+        run: ctest --test-dir build --output-on-failure -j32
+
   build:
     name: build (Release)
     runs-on: ubuntu-latest
