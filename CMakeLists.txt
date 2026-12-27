@@ -1,6 +1,66 @@
-cmake_minimum_required(VERSION 3.30)
-project(microcpp)
+# SPDX-License-Identifier: AGPL-3.0-only
+cmake_minimum_required(VERSION 3.20)
+
+project(micro VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_executable(microcpp main.cpp)
+option(MICRO_BUILD_TESTS "Build the test suite" OFF)
+option(MICRO_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
+
+add_library(micro src/micro.cpp)
+add_library(micro::micro ALIAS micro)
+
+target_include_directories(micro
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/micro/version.hpp.in
+    ${CMAKE_CURRENT_BINARY_DIR}/include/micro/version.hpp
+    @ONLY
+)
+
+include(GNUInstallDirs)
+
+if(MICRO_BUILD_TESTS)
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.14.0
+    )
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(MICRO_BUILD_BENCHMARKS)
+    include(FetchContent)
+    FetchContent_Declare(
+        googlebenchmark
+        GIT_REPOSITORY https://github.com/google/benchmark.git
+        GIT_TAG v1.8.3
+    )
+    set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googlebenchmark)
+    add_subdirectory(benchmarks)
+endif()
+
+install(TARGETS micro
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/micro
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/micro/version.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/micro)
