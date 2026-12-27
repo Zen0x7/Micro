@@ -5,6 +5,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload assets to'
+        required: true
+        default: 'v1.0.0'
 
 permissions:
   contents: write
@@ -33,5 +38,6 @@ jobs:
       - name: upload assets
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          find build/packages -type f -print0 | xargs -0 gh release upload "${{ github.event.release.tag_name }}" --clobber
+          find build/packages -type f -print0 | xargs -0 gh release upload "$TAG" --clobber
