@@ -1,6 +1,0 @@
-46511fffde5fabaaefe04dd8df088a94  usr/include/micro/micro.hpp
-b46783b0c4b22a4fddaca6f43f196136  usr/include/micro/src.hpp
-e5d23a2cd3bb33a019ad192071c1f771  usr/include/micro/version.hpp
-7d2083ca2f6ba57864847d6319989095  usr/include/micro/version.hpp.in
-be54adb2d948e4c34c4e6ce35a66f6bf  usr/lib/x86_64-linux-gnu/libmicro.a
-86007d0fb43b6b5ff8263ee3fef8cda4  usr/lib/x86_64-linux-gnu/libmicro.so
