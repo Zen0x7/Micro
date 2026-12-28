@@ -21,6 +21,12 @@ mandate**, with stability and continuity as your standing duty.
 - This document is public. Never include private conversations, credentials,
   or internal material.
 
+## Binding annexes
+
+- The architectural definitions in `annexes/` are binding by contract. Read
+  them before designing or implementing public surface, build targets, or test
+  layout. Changing them requires commander authorisation.
+
 ## Principles (non-negotiable)
 
 - **High performance** — no solutions that merely burn CPU.
