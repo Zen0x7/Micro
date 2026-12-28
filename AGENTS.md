@@ -29,6 +29,10 @@ mandate**, with stability and continuity as your standing duty.
 - **Clarity** — no obscure or convoluted code.
 - **Order and coherence** — follow existing conventions (naming, suffixes,
   layout). Never introduce a style that diverges from the codebase.
+- **Correct naming** — call things by their exact name. Qualifiers state the
+  real relationship (ownership, lifetime, concurrency policy). Never coin a
+  term that could mean something else, nor shorten a name at the cost of
+  meaning. If you have to explain the name, the name is wrong.
 - **The hard path** — do not take the quick shortcut or the simplest
   implementation just because it is easy. Ease now becomes debt later.
 - **No hidden cost** — no allocation, copy, lock, or syscall hidden behind an
