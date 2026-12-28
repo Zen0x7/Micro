@@ -9,9 +9,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MICRO_BUILD_TESTS "Build the test suite" OFF)
 option(MICRO_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
+option(MICRO_MEMORY_DEBUG "Enable out-of-line memory debug instrumentation" OFF)
 
-add_library(micro STATIC src/micro.cpp)
-add_library(micro_shared SHARED src/micro.cpp)
+set(MICRO_MEMORY_SOURCES
+    src/memory/types.cpp
+    src/memory/detail/side_table.cpp
+    src/memory/detail/core.cpp
+    src/memory/process_memory.cpp
+    src/memory/region.cpp
+    src/memory/thread_memory.cpp
+    src/memory/scoped_memory.cpp
+    src/memory/helpers.cpp
+)
+
+add_library(micro STATIC src/micro.cpp ${MICRO_MEMORY_SOURCES})
+add_library(micro_shared SHARED src/micro.cpp ${MICRO_MEMORY_SOURCES})
 set_target_properties(micro_shared PROPERTIES OUTPUT_NAME micro)
 add_library(micro::micro ALIAS micro)
 add_library(micro::micro_shared ALIAS micro_shared)
@@ -23,6 +35,12 @@ foreach(_t micro micro_shared)
       $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
       $<INSTALL_INTERFACE:include>
   )
+  target_compile_options(${_t} PRIVATE
+    $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-fno-exceptions>
+  )
+  if(MICRO_MEMORY_DEBUG)
+    target_compile_definitions(${_t} PRIVATE MICRO_MEMORY_DEBUG)
+  endif()
 endforeach()
 
 find_program(CLANG_TIDY_EXE NAMES clang-tidy)

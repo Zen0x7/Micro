@@ -1,0 +1,1484 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <gtest/gtest.h>
+#include <memory_resource>
+#include <micro/memory/detail/storage.hpp>
+#include <micro/memory/helpers.hpp>
+#include <micro/memory/process_memory.hpp>
+#include <micro/memory/region.hpp>
+#include <micro/memory/scoped_memory.hpp>
+#include <micro/memory/thread_memory.hpp>
+#include <micro/memory/types.hpp>
+#include <new>
+#include <optional>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace micro::memory::invariants
+{
+
+namespace
+{
+
+auto small_config() noexcept -> memory_config_t
+{
+    memory_config_t cfg;
+    cfg.chunk_bytes = 64 << 10;
+    cfg.small_threshold = 1 << 12;
+    cfg.medium_threshold = 16 << 10;
+    cfg.large_pool_max = 64 << 10;
+    cfg.slabs_per_class = 2;
+    cfg.thread_cache_cap = 4;
+    cfg.max_rss_bytes = 4 << 20;
+    return cfg;
+}
+
+template <class Policy> auto expect_reconciled(const process_memory_t<Policy>& root) -> void
+{
+    const memory_stats_t s = root.stats();
+    EXPECT_EQ(s.bytes_in_use + s.bytes_cached, s.bytes_mmap) << "F5: in_use + cached == mmap";
+    EXPECT_EQ(s.total_resident, s.bytes_mmap + s.heap_bytes) << "F5: resident == mmap + heap";
+    EXPECT_LE(s.total_resident, s.peak_resident);
+}
+
+auto fill_pattern(void* p, std::size_t bytes, std::byte pattern) noexcept -> void
+{
+    if (p != nullptr && bytes != 0)
+    {
+        std::memset(p, std::to_integer<int>(pattern), bytes);
+    }
+}
+
+auto expect_aligned(const void* p, std::size_t alignment) -> void
+{
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % alignment, 0u);
+}
+
+template <class T>
+concept fallible_resource = requires(T& res, std::size_t bytes, std::size_t alignment) {
+    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<void*, memory_error_t>>;
+};
+
+template <fallible_resource R>
+auto try_alloc(R& res, std::size_t bytes,
+               std::size_t alignment) noexcept -> std::expected<void*, memory_error_t>
+{
+    return res.allocate(bytes, alignment);
+}
+
+template <class Policy>
+auto try_alloc(scoped_memory_t<Policy>& res, std::size_t bytes,
+               std::size_t alignment) noexcept -> std::expected<void*, memory_error_t>
+{
+    return detail::try_allocate(res, bytes, alignment, false);
+}
+
+template <class R>
+auto try_dealloc(R& res, void* p, std::size_t bytes,
+                 std::size_t alignment) noexcept -> std::expected<void, memory_error_t>
+{
+    return res.deallocate(p, bytes, alignment);
+}
+
+auto is_budget_error(memory_error_t e) noexcept -> bool
+{
+    return e == memory_error_t::exhausted || e == memory_error_t::out_of_scope_budget ||
+           e == memory_error_t::out_of_region_budget || e == memory_error_t::alignment_unsupported;
+}
+
+template <class T>
+auto expect_error(const std::expected<T, memory_error_t>& r, memory_error_t expected) -> void
+{
+    EXPECT_FALSE(r.has_value()) << "expected error " << static_cast<int>(expected);
+    if (!r.has_value())
+    {
+        EXPECT_EQ(r.error(), expected);
+    }
+}
+
+class bound_probe_t : public memory_bound_t
+{
+  public:
+    explicit bound_probe_t(std::pmr::memory_resource& res) noexcept : memory_bound_t(res)
+    {
+    }
+
+    auto exposed_alloc() noexcept -> std::pmr::memory_resource&
+    {
+        return alloc();
+    }
+};
+
+template <memory_bound T> auto boot_probe(T&) noexcept -> void
+{
+}
+
+template <class T>
+concept bootable = requires(T& value) { boot_probe(value); };
+
+std::size_t g_handler_calls = 0;
+std::size_t g_handler_releases = 0;
+std::size_t g_handler_want = 0;
+std::size_t g_handler_budget_left = 0;
+
+auto reset_handler_probe() noexcept -> void
+{
+    g_handler_calls = 0;
+    g_handler_releases = 0;
+    g_handler_want = 0;
+    g_handler_budget_left = 0;
+}
+
+auto rejecting_handler(std::size_t want, std::size_t alignment,
+                       std::size_t budget_left) noexcept -> std::expected<segment_t, memory_error_t>
+{
+    ++g_handler_calls;
+    g_handler_want = want;
+    g_handler_budget_left = budget_left;
+    (void)alignment;
+    return std::unexpected(memory_error_t::exhausted);
+}
+
+auto handler_release(segment_t& seg) noexcept -> void
+{
+    ++g_handler_releases;
+    if (seg.data != nullptr)
+    {
+        if (seg.alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        {
+            ::operator delete(seg.data, std::align_val_t{seg.alignment});
+        }
+        else
+        {
+            ::operator delete(seg.data);
+        }
+        seg.data = nullptr;
+    }
+}
+
+auto supplying_handler(std::size_t want, std::size_t alignment,
+                       std::size_t budget_left) noexcept -> std::expected<segment_t, memory_error_t>
+{
+    ++g_handler_calls;
+    g_handler_want = want;
+    g_handler_budget_left = budget_left;
+    void* p = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
+                  ? ::operator new(want, std::align_val_t{alignment}, std::nothrow)
+                  : ::operator new(want, std::nothrow);
+    if (p == nullptr)
+    {
+        return std::unexpected(memory_error_t::exhausted);
+    }
+    return segment_t{p, want, alignment, segment_origin_t::handler_supplied, &handler_release};
+}
+
+auto spsc_noop_release(segment_t& seg) noexcept -> void
+{
+    seg.data = nullptr;
+}
+
+struct lfsr_t
+{
+    std::uint64_t state;
+
+    explicit lfsr_t(std::uint64_t seed) noexcept : state(seed)
+    {
+    }
+
+    auto next() noexcept -> std::uint64_t
+    {
+        std::uint64_t x = state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state = x;
+        return x;
+    }
+
+    auto pick(std::size_t n) noexcept -> std::size_t
+    {
+        return static_cast<std::size_t>(next() % n);
+    }
+};
+
+struct trace_result_t
+{
+    std::uint64_t offset_hash = 0;
+    memory_stats_t stats{};
+    std::size_t allocations = 0;
+    std::size_t failures = 0;
+};
+
+auto run_trace(std::uint64_t seed, std::size_t steps) -> trace_result_t
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 2 << 20;
+
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    constexpr std::size_t kSlots = 64;
+    struct slot_t
+    {
+        void* p = nullptr;
+        std::size_t bytes = 0;
+        std::size_t alignment = 1;
+        int tier = 0;
+        bool active = false;
+    };
+    std::array<slot_t, kSlots> slots{};
+    std::vector<std::uintptr_t> pointers;
+    pointers.reserve(steps);
+
+    constexpr std::array<std::size_t, 12> kSizes{0,    1,    15,   16,    17,    64,
+                                                 4095, 4096, 4097, 16384, 65536, 131072};
+    constexpr std::array<std::size_t, 10> kAligns{1, 2, 4, 8, 16, 32, 64, 128, 1024, 4096};
+
+    lfsr_t rng(seed);
+    trace_result_t result;
+
+    for (std::size_t step = 0; step < steps; ++step)
+    {
+        const std::size_t op = rng.pick(100);
+        if (op < 55)
+        {
+            std::size_t idx = kSlots;
+            for (std::size_t i = 0; i < kSlots; ++i)
+            {
+                if (!slots[i].active)
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx != kSlots)
+            {
+                const std::size_t bytes = kSizes[rng.pick(kSizes.size())];
+                const std::size_t alignment = kAligns[rng.pick(kAligns.size())];
+                const int tier = static_cast<int>(rng.pick(3));
+                const memory_stats_t before = root.stats();
+
+                std::expected<void*, memory_error_t> r = std::unexpected(memory_error_t::exhausted);
+                if (tier == 0)
+                {
+                    r = try_alloc(root, bytes, alignment);
+                }
+                else if (tier == 1)
+                {
+                    r = try_alloc(net, bytes, alignment);
+                }
+                else
+                {
+                    r = try_alloc(scope, bytes, alignment);
+                }
+
+                if (r)
+                {
+                    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(*r) % alignment, 0u);
+                    fill_pattern(*r, bytes, static_cast<std::byte>(step & 0xFFu));
+                    slots[idx] = slot_t{*r, bytes, alignment, tier, true};
+                    pointers.push_back(reinterpret_cast<std::uintptr_t>(*r));
+                    ++result.allocations;
+                }
+                else
+                {
+                    const memory_error_t e = r.error();
+                    EXPECT_TRUE(is_budget_error(e))
+                        << "unexpected allocation error: " << static_cast<int>(e);
+                    const memory_stats_t after = root.stats();
+                    EXPECT_EQ(after.bytes_in_use, before.bytes_in_use) << "X2: partial state";
+                    EXPECT_EQ(after.total_resident, before.total_resident) << "X2: partial state";
+                    ++result.failures;
+                }
+            }
+        }
+        else if (op < 90)
+        {
+            std::size_t idx = kSlots;
+            for (std::size_t k = 0; k < kSlots; ++k)
+            {
+                const std::size_t candidate = rng.pick(kSlots);
+                if (slots[candidate].active)
+                {
+                    idx = candidate;
+                    break;
+                }
+            }
+            if (idx < kSlots)
+            {
+                std::expected<void, memory_error_t> r = std::unexpected(memory_error_t::exhausted);
+                if (slots[idx].tier == 0)
+                {
+                    r = try_dealloc(root, slots[idx].p, slots[idx].bytes, slots[idx].alignment);
+                }
+                else if (slots[idx].tier == 1)
+                {
+                    r = try_dealloc(net, slots[idx].p, slots[idx].bytes, slots[idx].alignment);
+                }
+                else
+                {
+                    r = try_dealloc(scope, slots[idx].p, slots[idx].bytes, slots[idx].alignment);
+                }
+                EXPECT_TRUE(r.has_value()) << "model deallocate failed";
+                slots[idx].active = false;
+            }
+        }
+        else if (op < 96)
+        {
+            const auto r = scope.reset();
+            EXPECT_TRUE(r.has_value()) << "model scope reset failed";
+            for (auto& slot : slots)
+            {
+                if (slot.tier == 2)
+                {
+                    slot.active = false;
+                }
+            }
+        }
+        else
+        {
+            (void)root.stats();
+        }
+
+        expect_reconciled(root);
+        EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    }
+
+    for (auto& slot : slots)
+    {
+        if (!slot.active || slot.tier == 2)
+        {
+            continue;
+        }
+        std::expected<void, memory_error_t> r = std::unexpected(memory_error_t::exhausted);
+        if (slot.tier == 0)
+        {
+            r = try_dealloc(root, slot.p, slot.bytes, slot.alignment);
+        }
+        else
+        {
+            r = try_dealloc(net, slot.p, slot.bytes, slot.alignment);
+        }
+        EXPECT_TRUE(r.has_value()) << "model cleanup failed";
+        slot.active = false;
+    }
+    (void)scope.reset();
+    expect_reconciled(root);
+
+    result.stats = root.stats();
+    if (!pointers.empty())
+    {
+        const std::uintptr_t min_ptr = *std::min_element(pointers.begin(), pointers.end());
+        for (const std::uintptr_t p : pointers)
+        {
+            result.offset_hash = result.offset_hash * 1315423911ULL + (p - min_ptr);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+TEST(CompileTimeInvariants, StatefulTypesHaveNoDefaultConstructor)
+{
+    // C1: process_memory_t intentionally accepts memory_config_t{} by default argument
+    // (01-api.md), so the no-default-ctor invariant applies to the remaining stateful types.
+    static_assert(!std::is_default_constructible_v<memory_bound_t>);
+    static_assert(!std::is_default_constructible_v<region_t<single_thread_t>>);
+    static_assert(!std::is_default_constructible_v<region_t<thread_safe_t>>);
+    static_assert(!std::is_default_constructible_v<thread_memory_t<single_thread_t>>);
+    static_assert(!std::is_default_constructible_v<scoped_memory_t<single_thread_t>>);
+    static_assert(!std::is_default_constructible_v<spsc_chunk_queue_t<lock_free_t>>);
+    static_assert(!std::is_default_constructible_v<resource_deleter>);
+    SUCCEED();
+}
+
+TEST(CompileTimeInvariants, StatefulTypesAreNotCopyable)
+{
+    // C2
+    static_assert(!std::is_copy_constructible_v<memory_bound_t>);
+    static_assert(!std::is_copy_assignable_v<memory_bound_t>);
+    static_assert(!std::is_copy_constructible_v<process_memory_t<single_thread_t>>);
+    static_assert(!std::is_copy_assignable_v<process_memory_t<thread_safe_t>>);
+    static_assert(!std::is_copy_constructible_v<region_t<single_thread_t>>);
+    static_assert(!std::is_copy_assignable_v<region_t<thread_safe_t>>);
+    static_assert(!std::is_copy_constructible_v<thread_memory_t<single_thread_t>>);
+    static_assert(!std::is_copy_assignable_v<thread_memory_t<thread_safe_t>>);
+    static_assert(!std::is_copy_constructible_v<scoped_memory_t<single_thread_t>>);
+    static_assert(!std::is_copy_assignable_v<scoped_memory_t<thread_safe_t>>);
+    static_assert(!std::is_copy_constructible_v<spsc_chunk_queue_t<lock_free_t>>);
+    static_assert(!std::is_copy_assignable_v<spsc_chunk_queue_t<lock_free_t>>);
+    SUCCEED();
+}
+
+TEST(CompileTimeInvariants, MovePreservesBindingAndAssignmentIsDeleted)
+{
+    // C3: bound types are move-constructible with immutable binding; move assignment deleted.
+    static_assert(std::is_nothrow_move_constructible_v<memory_bound_t>);
+    static_assert(std::is_nothrow_move_constructible_v<thread_memory_t<single_thread_t>>);
+    static_assert(std::is_nothrow_move_constructible_v<scoped_memory_t<single_thread_t>>);
+    static_assert(!std::is_move_assignable_v<memory_bound_t>);
+    static_assert(!std::is_move_assignable_v<process_memory_t<thread_safe_t>>);
+    static_assert(!std::is_move_assignable_v<region_t<thread_safe_t>>);
+    static_assert(!std::is_move_assignable_v<thread_memory_t<single_thread_t>>);
+    static_assert(!std::is_move_assignable_v<scoped_memory_t<single_thread_t>>);
+    static_assert(!std::is_move_assignable_v<spsc_chunk_queue_t<lock_free_t>>);
+    // Root, region and SPSC queue are immovable.
+    static_assert(!std::is_move_constructible_v<process_memory_t<thread_safe_t>>);
+    static_assert(!std::is_move_constructible_v<region_t<thread_safe_t>>);
+    static_assert(!std::is_move_constructible_v<spsc_chunk_queue_t<lock_free_t>>);
+
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+
+    bound_probe_t probe(root);
+    auto moved_probe = std::move(probe);
+    EXPECT_EQ(&moved_probe.exposed_alloc(), static_cast<std::pmr::memory_resource*>(&root));
+
+    auto mem = net.thread<single_thread_t>();
+    auto moved_mem = std::move(mem);
+    auto& base_mem = static_cast<std::pmr::memory_resource&>(moved_mem);
+    void* p = base_mem.allocate(64, alignof(std::max_align_t));
+    EXPECT_GE(net.stats().bytes_in_use, 64u);
+    EXPECT_STREQ(moved_mem.stats().region_name, "network");
+    base_mem.deallocate(p, 64, alignof(std::max_align_t));
+
+    auto scope = moved_mem.scope(budget_t{4096});
+    auto moved_scope = std::move(scope);
+    auto r = try_alloc(moved_scope, 64, 8);
+    ASSERT_TRUE(r.has_value());
+    auto d = try_dealloc(moved_scope, *r, 64, 8);
+    EXPECT_TRUE(d.has_value());
+    EXPECT_STREQ(net.stats().region_name, "network");
+    expect_reconciled(root);
+}
+
+TEST(CompileTimeInvariants, MemoryBoundConceptGatesBoot)
+{
+    // C4
+    static_assert(memory_bound<bound_probe_t>);
+    static_assert(!memory_bound<int>);
+    static_assert(!memory_bound<std::pmr::memory_resource>);
+    static_assert(!memory_bound<process_memory_t<thread_safe_t>>);
+    static_assert(!bootable<int>);
+    static_assert(!bootable<process_memory_t<thread_safe_t>>);
+    static_assert(bootable<bound_probe_t>);
+    SUCCEED();
+}
+
+TEST(CompileTimeInvariants, SingleThreadStorageHasZeroMutexAndAtomic)
+{
+    // C5 and structural proof of T1.
+    using namespace detail;
+    static_assert(std::is_empty_v<sync_members<single_thread_t>>);
+    static_assert(!is_lock_or_atomic_v<sync_members<single_thread_t>>);
+    static_assert(no_lock_no_atomic_storage<process_memory_storage<single_thread_t>>);
+    static_assert(no_lock_no_atomic_storage<region_storage<single_thread_t>>);
+    static_assert(no_lock_no_atomic_storage<thread_memory_storage<single_thread_t>>);
+    static_assert(no_lock_no_atomic_storage<scoped_memory_storage<single_thread_t>>);
+    static_assert(no_lock_no_atomic_storage<spsc_chunk_queue_storage<single_thread_t>>);
+    static_assert(!no_lock_no_atomic_storage<process_memory_storage<thread_safe_t>>);
+    static_assert(!no_lock_no_atomic_storage<process_memory_storage<lock_free_t>>);
+    SUCCEED();
+}
+
+TEST(CompileTimeInvariants, PolicyIsPartOfTheType)
+{
+    // C6
+    static_assert(memory_policy<single_thread_t>);
+    static_assert(memory_policy<lock_free_t>);
+    static_assert(memory_policy<thread_safe_t>);
+    static_assert(
+        !std::is_same_v<process_memory_t<single_thread_t>, process_memory_t<thread_safe_t>>);
+    static_assert(!std::is_same_v<process_memory_t<lock_free_t>, process_memory_t<thread_safe_t>>);
+    static_assert(!std::is_same_v<region_t<single_thread_t>, region_t<thread_safe_t>>);
+    static_assert(
+        !std::is_same_v<thread_memory_t<single_thread_t>, thread_memory_t<thread_safe_t>>);
+    static_assert(
+        !std::is_same_v<scoped_memory_t<single_thread_t>, scoped_memory_t<thread_safe_t>>);
+    SUCCEED();
+}
+
+TEST(LifetimeInvariants, ForeignPointerRejected)
+{
+    // L3, fallible API path.
+    memory_config_t cfg = small_config();
+    cfg.on_exhausted = &default_exhaustion_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    std::byte foreign[64]{};
+    expect_error(root.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+    expect_error(net.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+    expect_error(scope.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+
+    auto owned = root.allocate(64, 8);
+    ASSERT_TRUE(owned.has_value());
+    expect_error(net.deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
+    expect_error(scope.deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
+    EXPECT_TRUE(root.deallocate(*owned, 64, 8).has_value());
+    expect_reconciled(root);
+}
+
+TEST(LifetimeInvariants, DoubleFreeRejected)
+{
+    // L5
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    auto r_root = root.allocate(64, 8);
+    ASSERT_TRUE(r_root.has_value());
+    EXPECT_TRUE(root.deallocate(*r_root, 64, 8).has_value());
+    expect_error(root.deallocate(*r_root, 64, 8), memory_error_t::foreign_pointer);
+
+    auto r_region = net.allocate(64, 8);
+    ASSERT_TRUE(r_region.has_value());
+    EXPECT_TRUE(net.deallocate(*r_region, 64, 8).has_value());
+    expect_error(net.deallocate(*r_region, 64, 8), memory_error_t::foreign_pointer);
+
+    auto r_scope = try_alloc(scope, 64, 8);
+    ASSERT_TRUE(r_scope.has_value());
+    EXPECT_TRUE(scope.deallocate(*r_scope, 64, 8).has_value());
+    expect_error(scope.deallocate(*r_scope, 64, 8), memory_error_t::foreign_pointer);
+    expect_reconciled(root);
+}
+
+TEST(LifetimeInvariants, ScopeViolationRejected)
+{
+    // L4: sibling and ancestor pointers are rejected by a child scope.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto parent = mem.scope(budget_t{64 << 10});
+    auto sibling = mem.scope(budget_t{64 << 10});
+
+    auto from_parent = try_alloc(parent, 64, 8);
+    ASSERT_TRUE(from_parent.has_value());
+
+    {
+        scoped_memory_t<single_thread_t> child(parent);
+        expect_error(child.deallocate(*from_parent, 64, 8), memory_error_t::scope_violation);
+
+        auto from_sibling = try_alloc(sibling, 64, 8);
+        ASSERT_TRUE(from_sibling.has_value());
+        expect_error(child.deallocate(*from_sibling, 64, 8), memory_error_t::scope_violation);
+        EXPECT_TRUE(sibling.deallocate(*from_sibling, 64, 8).has_value());
+
+        auto from_child = try_alloc(child, 64, 8);
+        ASSERT_TRUE(from_child.has_value());
+        auto back_to_parent = parent.deallocate(*from_child, 64, 8);
+        EXPECT_FALSE(back_to_parent.has_value());
+        EXPECT_TRUE(child.deallocate(*from_child, 64, 8).has_value());
+    }
+
+    EXPECT_TRUE(parent.deallocate(*from_parent, 64, 8).has_value());
+    expect_reconciled(root);
+}
+
+TEST(LifetimeInvariants, NestedScopeDepthTracksHierarchy)
+{
+    // L1 (public-API portion): epoch tokens themselves are Debug side-table internals.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    EXPECT_EQ(root.stats().scope_depth, 0u);
+
+    {
+        auto outer = mem.scope(budget_t{64 << 10});
+        EXPECT_EQ(root.stats().scope_depth, 1u);
+        {
+            scoped_memory_t<single_thread_t> inner(outer);
+            EXPECT_EQ(root.stats().scope_depth, 2u);
+        }
+        EXPECT_EQ(root.stats().scope_depth, 1u);
+    }
+    EXPECT_EQ(root.stats().scope_depth, 0u);
+    expect_reconciled(root);
+}
+
+#if defined(MICRO_MEMORY_DEBUG) && !defined(__SANITIZE_THREAD__)
+TEST(LifetimeInvariants, DebugDetectsChildOutlivingParent)
+{
+    // L1: Debug epoch token checked on child destructor.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    EXPECT_DEATH(
+        {
+            std::optional<scoped_memory_t<single_thread_t>> child;
+            {
+                auto mem = net.thread<single_thread_t>();
+                child.emplace(mem);
+            }
+            child.reset();
+        },
+        ".*");
+}
+#endif
+
+TEST(MemoryOriginInvariants, NoImplicitFallbackOnExhaustion)
+{
+    // M2
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 64 << 10;
+    cfg.on_exhausted = &default_exhaustion_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{1 << 20});
+
+    expect_error(root.allocate(256 << 10, 8), memory_error_t::exhausted);
+    expect_error(net.allocate(256 << 10, 8), memory_error_t::exhausted);
+    expect_error(try_alloc(scope, 256 << 10, 8), memory_error_t::exhausted);
+
+    EXPECT_EQ(root.stats().heap_bytes, 0u);
+    EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    expect_reconciled(root);
+}
+
+TEST(MemoryOriginInvariants, DoIsEqualIsStrictInstanceIdentity)
+{
+    // M4
+    process_memory_t<thread_safe_t> root_a(small_config());
+    process_memory_t<thread_safe_t> root_b(small_config());
+    auto& net_a = root_a.region("network", budget_t{1 << 20});
+    auto& net_b = root_a.region("other", budget_t{1 << 20});
+    auto mem_a = net_a.thread<single_thread_t>();
+    auto mem_b = net_a.thread<single_thread_t>();
+    auto scope_a = mem_a.scope(budget_t{4096});
+    auto scope_b = mem_a.scope(budget_t{4096});
+
+    const std::pmr::memory_resource& ra = root_a;
+    const std::pmr::memory_resource& rb = root_b;
+    EXPECT_TRUE(ra == ra);
+    EXPECT_FALSE(ra == rb);
+    EXPECT_FALSE(ra == static_cast<const std::pmr::memory_resource&>(net_a));
+    EXPECT_TRUE(static_cast<const std::pmr::memory_resource&>(net_a) ==
+                static_cast<const std::pmr::memory_resource&>(net_a));
+    EXPECT_FALSE(static_cast<const std::pmr::memory_resource&>(net_a) ==
+                 static_cast<const std::pmr::memory_resource&>(net_b));
+    EXPECT_TRUE(static_cast<const std::pmr::memory_resource&>(mem_a) ==
+                static_cast<const std::pmr::memory_resource&>(mem_a));
+    EXPECT_FALSE(static_cast<const std::pmr::memory_resource&>(mem_a) ==
+                 static_cast<const std::pmr::memory_resource&>(mem_b));
+    EXPECT_TRUE(static_cast<const std::pmr::memory_resource&>(scope_a) ==
+                static_cast<const std::pmr::memory_resource&>(scope_a));
+    EXPECT_FALSE(static_cast<const std::pmr::memory_resource&>(scope_a) ==
+                 static_cast<const std::pmr::memory_resource&>(scope_b));
+
+    std::pmr::polymorphic_allocator<std::byte> alloc_a(&root_a);
+    std::pmr::polymorphic_allocator<std::byte> alloc_b(&root_b);
+    EXPECT_EQ(alloc_a, alloc_a);
+    EXPECT_NE(alloc_a, alloc_b);
+}
+
+TEST(MemoryOriginInvariants, MaxRssCeilingIncludesHeapAndIsNeverExceeded)
+{
+    // M5: with the default handler, the root ceiling is enforced; heap_bytes is 0.
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &default_exhaustion_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+
+    bool saw_exhaustion = false;
+    for (std::size_t i = 0; i < 16; ++i)
+    {
+        const auto r = net.allocate(64 << 10, 64);
+        if (r)
+        {
+            fill_pattern(*r, 64 << 10, std::byte{0x5A});
+        }
+        else
+        {
+            EXPECT_EQ(r.error(), memory_error_t::exhausted);
+            saw_exhaustion = true;
+        }
+        expect_reconciled(root);
+        EXPECT_EQ(root.stats().heap_bytes, 0u);
+        EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    }
+    EXPECT_TRUE(saw_exhaustion);
+}
+
+TEST(MemoryOriginInvariants, OverAlignedRequestsHonourAlignment)
+{
+    // M6: alignments up to 4096 across all public allocation tiers.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{2 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{1 << 20});
+
+    constexpr std::array<std::size_t, 13> kAlignments{1,   2,   4,   8,    16,   32,  64,
+                                                      128, 256, 512, 1024, 2048, 4096};
+    constexpr std::array<std::size_t, 5> kSizes{1, 64, 4096, 8192, 32768};
+
+    for (const std::size_t alignment : kAlignments)
+    {
+        for (const std::size_t size : kSizes)
+        {
+            const std::array<std::expected<void*, memory_error_t>, 3> results{
+                root.allocate(size, alignment), net.allocate(size, alignment),
+                try_alloc(scope, size, alignment)};
+            for (const auto& r : results)
+            {
+                ASSERT_TRUE(r.has_value()) << "size=" << size << " alignment=" << alignment;
+                expect_aligned(*r, alignment);
+                fill_pattern(*r, size, std::byte{0x33});
+            }
+            expect_reconciled(root);
+            EXPECT_TRUE(root.deallocate(*results[0], size, alignment).has_value());
+            EXPECT_TRUE(net.deallocate(*results[1], size, alignment).has_value());
+            EXPECT_TRUE(scope.deallocate(*results[2], size, alignment).has_value());
+            expect_reconciled(root);
+        }
+    }
+}
+
+TEST(FragmentationInvariants, ReconciliationAfterEveryOperation)
+{
+    // F5 (listed as F3 in the task brief's grouping).
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+
+    expect_reconciled(root);
+    for (std::size_t i = 0; i < 256; ++i)
+    {
+        auto scope = mem.scope(budget_t{64 << 10});
+        auto a = try_alloc(scope, 32 + (i % 128), 16);
+        ASSERT_TRUE(a.has_value());
+        auto b = net.allocate(1024 + (i % 4096), 64);
+        ASSERT_TRUE(b.has_value());
+        expect_reconciled(root);
+        EXPECT_TRUE(scope.deallocate(*a, 32 + (i % 128), 16).has_value());
+        expect_reconciled(root);
+        EXPECT_TRUE(net.deallocate(*b, 1024 + (i % 4096), 64).has_value());
+        expect_reconciled(root);
+    }
+}
+
+TEST(FragmentationInvariants, HugeMmapBaselineAndWarmLargePool)
+{
+    // F3: dedicated mmap returns to baseline; warm large pool does not acquire new mappings.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{2 << 20});
+    const std::size_t huge = small_config().large_pool_max + 1;
+    const std::size_t baseline = root.stats().bytes_mmap;
+
+    for (std::size_t i = 0; i < 256; ++i)
+    {
+        auto r = net.allocate(huge, 4096);
+        ASSERT_TRUE(r.has_value());
+        expect_aligned(*r, 4096);
+        EXPECT_TRUE(net.deallocate(*r, huge, 4096).has_value());
+        EXPECT_EQ(root.stats().bytes_mmap, baseline)
+            << "dedicated mmap was retained after huge release";
+        expect_reconciled(root);
+    }
+
+    constexpr std::size_t large = 32 << 10;
+    constexpr std::size_t kWarmup = 64;
+    constexpr std::size_t kCycles = 1024;
+    for (std::size_t i = 0; i < kWarmup; ++i)
+    {
+        auto r = net.allocate(large, 64);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(net.deallocate(*r, large, 64).has_value());
+    }
+    const memory_stats_t warm = root.stats();
+    for (std::size_t i = 0; i < kCycles; ++i)
+    {
+        auto r = net.allocate(large, 64);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(net.deallocate(*r, large, 64).has_value());
+        EXPECT_EQ(root.stats().bytes_mmap, warm.bytes_mmap)
+            << "warm large pool acquired a new mapping";
+        EXPECT_LE(root.stats().chunks, warm.chunks + 1);
+        expect_reconciled(root);
+    }
+}
+
+TEST(FragmentationInvariants, BoundedInternalWasteForNormalClasses)
+{
+    // F6: for a x2 geometric table, 1 - requested/allocated <= 0.5 on the top class
+    // (small_threshold/2, small_threshold]. Lower classes have a 16 B minimum slot.
+    const memory_config_t cfg = small_config();
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+
+    lfsr_t rng(0x6C8E9CF570932BDDULL);
+    for (std::size_t i = 0; i < 1024; ++i)
+    {
+        const std::size_t bytes = (cfg.small_threshold / 2) + 1 + rng.pick(cfg.small_threshold / 2);
+        const std::size_t before = root.stats().bytes_in_use;
+        auto r = net.allocate(bytes, 16);
+        ASSERT_TRUE(r.has_value());
+        const std::size_t allocated = root.stats().bytes_in_use - before;
+        EXPECT_GE(allocated, bytes);
+        EXPECT_LE(allocated, 2 * bytes) << "waste > 50% for bytes=" << bytes;
+        EXPECT_TRUE(net.deallocate(*r, bytes, 16).has_value());
+        expect_reconciled(root);
+    }
+}
+
+TEST(FragmentationInvariants, CacheStaysWithinCap)
+{
+    // F8: bytes_cached stays bounded by thread_cache_cap * chunk_bytes.
+    memory_config_t cfg = small_config();
+    cfg.thread_cache_cap = 4;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+
+    const std::size_t cap_bytes = cfg.thread_cache_cap * cfg.chunk_bytes;
+    for (std::size_t i = 0; i < 1024; ++i)
+    {
+        auto r = net.allocate(16 << 10, 64);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(net.deallocate(*r, 16 << 10, 64).has_value());
+        EXPECT_LE(root.stats().bytes_cached, cap_bytes);
+        expect_reconciled(root);
+    }
+}
+
+TEST(ConcurrencyInvariants, SingleThreadHotPathHasNoSyncState)
+{
+    // T1: structural zero-atomics/zero-locks proof is in CompileTimeInvariants.
+    process_memory_t<single_thread_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    for (std::size_t i = 0; i < 4096; ++i)
+    {
+        auto scope = mem.scope(budget_t{16 << 10});
+        auto r = try_alloc(scope, 64 + (i % 256), 16);
+        ASSERT_TRUE(r.has_value());
+        fill_pattern(*r, 64 + (i % 256), std::byte{0x77});
+        EXPECT_TRUE(scope.deallocate(*r, 64 + (i % 256), 16).has_value());
+    }
+    expect_reconciled(root);
+}
+
+TEST(ConcurrencyInvariants, ThreadSafeMultiThreadNoRace)
+{
+    // T3: shared thread_safe_t region; each thread owns its single_thread_t view.
+    constexpr std::size_t kThreads = 4;
+    constexpr std::size_t kOps = 2048;
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{2 << 20});
+    std::array<bool, kThreads> ok{};
+    std::array<std::thread, kThreads> threads;
+
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads[t] = std::thread(
+            [&net, &ok, t]
+            {
+                auto mem = net.thread<single_thread_t>();
+                auto scope = mem.scope(budget_t{64 << 10});
+                for (std::size_t i = 0; i < kOps; ++i)
+                {
+                    const std::size_t bytes = 32 + ((i + t) % 512);
+                    auto shared = net.allocate(bytes, 16);
+                    if (!shared)
+                    {
+                        ok[t] = false;
+                        return;
+                    }
+                    fill_pattern(*shared, bytes, static_cast<std::byte>(t + 1));
+                    auto local = try_alloc(scope, 16 + (i % 64), 8);
+                    if (!local)
+                    {
+                        (void)net.deallocate(*shared, bytes, 16);
+                        ok[t] = false;
+                        return;
+                    }
+                    if (!scope.deallocate(*local, 16 + (i % 64), 8) ||
+                        !net.deallocate(*shared, bytes, 16))
+                    {
+                        ok[t] = false;
+                        return;
+                    }
+                }
+                ok[t] = true;
+            });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        EXPECT_TRUE(ok[t]) << "thread " << t << " failed";
+    }
+    expect_reconciled(root);
+}
+
+TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
+{
+    // T4: single producer / single consumer whole-chunk ownership transfer.
+    constexpr std::size_t kChunks = 2048;
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("ipc", budget_t{1 << 20});
+    spsc_chunk_queue_t<lock_free_t> mailbox(net);
+
+    bool producer_ok = false;
+    bool consumer_ok = false;
+    std::size_t pushed = 0;
+    std::size_t popped = 0;
+    std::vector<bool> seen(kChunks, false);
+
+    std::thread producer(
+        [&]
+        {
+            for (std::size_t i = 0; i < kChunks; ++i)
+            {
+                auto r = net.allocate(sizeof(std::size_t), alignof(std::size_t));
+                if (!r)
+                {
+                    return;
+                }
+                *static_cast<std::size_t*>(*r) = i;
+                segment_t chunk{*r, sizeof(std::size_t), alignof(std::size_t),
+                                segment_origin_t::root_chunk, &spsc_noop_release};
+                bool enqueued = false;
+                for (std::size_t spin = 0; spin < 200000; ++spin)
+                {
+                    if (mailbox.push(chunk))
+                    {
+                        enqueued = true;
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+                if (!enqueued)
+                {
+                    (void)net.deallocate(*r, sizeof(std::size_t), alignof(std::size_t));
+                    return;
+                }
+                ++pushed;
+            }
+            producer_ok = true;
+        });
+
+    std::thread consumer(
+        [&]
+        {
+            std::size_t spins = 0;
+            while (popped < kChunks)
+            {
+                auto r = mailbox.pop();
+                if (!r)
+                {
+                    if (++spins > 5000000)
+                    {
+                        return;
+                    }
+                    std::this_thread::yield();
+                    continue;
+                }
+                spins = 0;
+                const std::size_t seq = *static_cast<const std::size_t*>(r->data);
+                if (seq >= kChunks || seen[seq])
+                {
+                    return;
+                }
+                seen[seq] = true;
+                ++popped;
+                if (!net.deallocate(r->data, r->bytes, r->alignment))
+                {
+                    return;
+                }
+            }
+            consumer_ok = true;
+        });
+
+    producer.join();
+    consumer.join();
+    EXPECT_TRUE(producer_ok) << "producer pushed " << pushed << " of " << kChunks;
+    EXPECT_TRUE(consumer_ok) << "consumer popped " << popped << " of " << kChunks;
+    EXPECT_EQ(pushed, kChunks);
+    EXPECT_EQ(popped, kChunks);
+    for (std::size_t i = 0; i < kChunks; ++i)
+    {
+        EXPECT_TRUE(seen[i]) << "lost chunk " << i;
+    }
+    EXPECT_TRUE(mailbox.empty());
+    expect_reconciled(root);
+}
+
+TEST(ConcurrencyInvariants, ThroughputScalingSmoke)
+{
+    // T6 smoke: benchmark efficiency gate (0.8 at 8 threads) lives in benchmarks/.
+    constexpr std::array<std::size_t, 3> kThreadCounts{1, 2, 4};
+    constexpr std::size_t kOpsPerThread = 10000;
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{2 << 20});
+
+    for (const std::size_t count : kThreadCounts)
+    {
+        std::array<bool, 4> ok{};
+        std::array<std::thread, 4> threads;
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t t = 0; t < count; ++t)
+        {
+            threads[t] = std::thread(
+                [&net, &ok, t]
+                {
+                    for (std::size_t i = 0; i < kOpsPerThread; ++i)
+                    {
+                        const std::size_t bytes = 32 + ((i + t) % 256);
+                        auto r = net.allocate(bytes, 16);
+                        if (!r)
+                        {
+                            ok[t] = false;
+                            return;
+                        }
+                        if (!net.deallocate(*r, bytes, 16))
+                        {
+                            ok[t] = false;
+                            return;
+                        }
+                    }
+                    ok[t] = true;
+                });
+        }
+        for (std::size_t t = 0; t < count; ++t)
+        {
+            threads[t].join();
+            EXPECT_TRUE(ok[t]) << "threads=" << count << " worker=" << t;
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        EXPECT_GT(elapsed.count(), 0);
+        expect_reconciled(root);
+    }
+}
+
+TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
+{
+    // S1: wipe on deallocate, observed before reuse without reading unmapped memory.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    constexpr std::size_t kBytes = 128;
+    constexpr std::size_t kAlign = 8;
+    auto r = scope.allocate(kBytes, kAlign, secret_t{});
+    ASSERT_TRUE(r.has_value());
+    fill_pattern(*r, kBytes, std::byte{0xA5});
+    EXPECT_TRUE(scope.deallocate(*r, kBytes, kAlign).has_value());
+
+    const volatile auto* wiped = static_cast<const volatile std::byte*>(*r);
+    for (std::size_t i = 0; i < kBytes; ++i)
+    {
+        EXPECT_EQ(static_cast<unsigned char>(wiped[i]), 0u) << "secret byte " << i << " not wiped";
+    }
+
+    auto reused = try_alloc(scope, kBytes, kAlign);
+    ASSERT_TRUE(reused.has_value());
+    if (*reused == *r)
+    {
+        const volatile auto* bytes = static_cast<const volatile std::byte*>(*reused);
+        for (std::size_t i = 0; i < kBytes; ++i)
+        {
+            EXPECT_EQ(static_cast<unsigned char>(bytes[i]), 0u);
+        }
+    }
+    EXPECT_TRUE(scope.deallocate(*reused, kBytes, kAlign).has_value());
+    expect_reconciled(root);
+}
+
+TEST(RegionAndSecretInvariants, NonSecretBlocksHaveNoWipeGuarantee)
+{
+    // S2: the bzero-call counter is not exposed on the public API, so the zero-cost
+    // claim cannot be measured here; this records the absence of a secret_t flag.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    auto r = try_alloc(scope, 64, 8);
+    ASSERT_TRUE(r.has_value());
+    fill_pattern(*r, 64, std::byte{0xC3});
+    EXPECT_TRUE(scope.deallocate(*r, 64, 8).has_value());
+    auto reused = try_alloc(scope, 64, 8);
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_TRUE(scope.deallocate(*reused, 64, 8).has_value());
+    expect_reconciled(root);
+    SUCCEED() << "S2 wipe counter unavailable through public headers";
+}
+
+TEST(RegionAndSecretInvariants, RegionBudgetsAreIndependent)
+{
+    // S3
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 2 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{64 << 10});
+    auto& orm = root.region("orm", budget_t{1 << 20});
+
+    auto first = net.allocate(32 << 10, 16);
+    ASSERT_TRUE(first.has_value());
+    const std::size_t orm_before = orm.stats().bytes_in_use;
+    const auto exceeded = net.allocate(64 << 10, 16);
+    ASSERT_FALSE(exceeded.has_value());
+    EXPECT_EQ(exceeded.error(), memory_error_t::out_of_region_budget);
+    EXPECT_EQ(orm.stats().bytes_in_use, orm_before);
+
+    auto orm_alloc = orm.allocate(32 << 10, 16);
+    ASSERT_TRUE(orm_alloc.has_value());
+    EXPECT_EQ(std::strcmp(net.stats().region_name, "network"), 0);
+    EXPECT_EQ(std::strcmp(orm.stats().region_name, "orm"), 0);
+    EXPECT_EQ(net.budget().bytes, 64 << 10);
+    EXPECT_EQ(orm.budget().bytes, 1 << 20);
+
+    EXPECT_TRUE(net.deallocate(*first, 32 << 10, 16).has_value());
+    EXPECT_TRUE(orm.deallocate(*orm_alloc, 32 << 10, 16).has_value());
+    expect_reconciled(root);
+}
+
+TEST(RegionAndSecretInvariants, ThreadMemoryAttributedToExactlyOneRegion)
+{
+    // R1
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto& orm = root.region("orm", budget_t{1 << 20});
+    auto net_mem = net.thread<single_thread_t>();
+    auto orm_mem = orm.thread<single_thread_t>();
+
+    EXPECT_STREQ(net_mem.stats().region_name, "network");
+    EXPECT_STREQ(orm_mem.stats().region_name, "orm");
+
+    auto& net_base = static_cast<std::pmr::memory_resource&>(net_mem);
+    void* p = net_base.allocate(128, 16);
+    EXPECT_GE(net.stats().bytes_in_use, 128u);
+    EXPECT_EQ(orm.stats().bytes_in_use, 0u);
+    net_base.deallocate(p, 128, 16);
+
+    auto& orm_base = static_cast<std::pmr::memory_resource&>(orm_mem);
+    void* q = orm_base.allocate(128, 16);
+    EXPECT_GE(orm.stats().bytes_in_use, 128u);
+    EXPECT_EQ(net.stats().bytes_in_use, 0u);
+    orm_base.deallocate(q, 128, 16);
+    expect_reconciled(root);
+}
+
+TEST(RegionAndSecretInvariants, ScopeBudgetCannotReachRoot)
+{
+    // S4
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 64 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{32 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{4 << 20});
+
+    const std::size_t before = root.stats().total_resident;
+    const auto r = try_alloc(scope, 5 << 20, 64);
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), memory_error_t::out_of_scope_budget);
+    EXPECT_EQ(root.stats().total_resident, before);
+    expect_reconciled(root);
+}
+
+TEST(RegionAndSecretInvariants, ErrorPrecedenceScopeRegionRootHandler)
+{
+    // X1: scope -> region -> root ceiling -> handler.
+    reset_handler_probe();
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &rejecting_handler;
+        process_memory_t<thread_safe_t> root(cfg);
+        auto& net = root.region("network", budget_t{1 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{8 << 10});
+
+        const auto r = try_alloc(scope, 16 << 10, 16);
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), memory_error_t::out_of_scope_budget);
+        EXPECT_EQ(g_handler_calls, 0u);
+        expect_reconciled(root);
+    }
+    reset_handler_probe();
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &rejecting_handler;
+        process_memory_t<thread_safe_t> root(cfg);
+        auto& net = root.region("network", budget_t{8 << 10});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{1 << 20});
+
+        const auto r = try_alloc(scope, 16 << 10, 16);
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), memory_error_t::out_of_region_budget);
+        EXPECT_EQ(g_handler_calls, 0u);
+        expect_reconciled(root);
+    }
+    reset_handler_probe();
+    {
+        memory_config_t cfg = small_config();
+        cfg.max_rss_bytes = 64 << 10;
+        cfg.on_exhausted = &rejecting_handler;
+        process_memory_t<thread_safe_t> root(cfg);
+        auto& net = root.region("network", budget_t{1 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{1 << 20});
+
+        const auto r = try_alloc(scope, 128 << 10, 16);
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), memory_error_t::exhausted);
+        EXPECT_GE(g_handler_calls, 1u);
+        EXPECT_GE(g_handler_want, 128 << 10);
+        EXPECT_GT(g_handler_budget_left, 0u);
+        expect_reconciled(root);
+    }
+}
+
+TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
+{
+    // X1b: explicit heap fallback through failure_handler_t, tracked as heap_bytes.
+    reset_handler_probe();
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &supplying_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{1 << 20});
+
+    auto first = net.allocate(192 << 10, 16);
+    ASSERT_TRUE(first.has_value());
+    expect_aligned(*first, 16);
+    reset_handler_probe();
+
+    const auto r = net.allocate(128 << 10, 64);
+    ASSERT_TRUE(r.has_value()) << "handler-supplied segment was not returned";
+    expect_aligned(*r, 64);
+    EXPECT_GE(g_handler_calls, 1u);
+    EXPECT_GE(root.stats().heap_bytes, 128 << 10);
+    EXPECT_EQ(root.stats().total_resident, root.stats().bytes_mmap + root.stats().heap_bytes);
+    expect_reconciled(root);
+
+    EXPECT_TRUE(net.deallocate(*r, 128 << 10, 64).has_value());
+    EXPECT_EQ(g_handler_releases, 1u);
+    EXPECT_EQ(root.stats().heap_bytes, 0u);
+    EXPECT_TRUE(net.deallocate(*first, 192 << 10, 16).has_value());
+    expect_reconciled(root);
+}
+
+TEST(ShutdownInvariants, CloseRejectsNewAllocationsAndShutdownDrains)
+{
+    // D1
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+
+    auto before = root.allocate(64, 8);
+    ASSERT_TRUE(before.has_value());
+    EXPECT_TRUE(root.deallocate(*before, 64, 8).has_value());
+
+    root.close();
+    expect_error(root.allocate(64, 8), memory_error_t::shut_down);
+    expect_error(net.allocate(64, 8), memory_error_t::shut_down);
+    expect_error(try_alloc(scope, 64, 8), memory_error_t::shut_down);
+    expect_reconciled(root);
+
+    // Children must be destroyed before phase 2.
+    (void)scope.reset();
+}
+
+TEST(ShutdownInvariants, ShutdownAfterChildrenDrainedReleasesMappings)
+{
+    // D1/D2 happy path: shutdown with zero live children.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    {
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{64 << 10});
+        auto r = try_alloc(scope, 256, 16);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(scope.deallocate(*r, 256, 16).has_value());
+    }
+    root.close();
+    root.shutdown();
+    EXPECT_EQ(root.stats().total_resident, 0u);
+    expect_reconciled(root);
+}
+
+#if defined(MICRO_MEMORY_DEBUG) && !defined(__SANITIZE_THREAD__)
+TEST(ShutdownInvariants, DebugShutdownDetectsLiveChildren)
+{
+    // D2: Debug assertion identifying a live child.
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{64 << 10});
+    EXPECT_DEATH(root.shutdown(), ".*");
+}
+#endif
+
+TEST(RecoveryInvariants, NoPartialStateAfterFailedAllocation)
+{
+    // X2
+    memory_config_t cfg = small_config();
+    cfg.on_exhausted = &default_exhaustion_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{16 << 10});
+
+    auto ok = net.allocate(8 << 10, 64);
+    ASSERT_TRUE(ok.has_value());
+    const memory_stats_t before = root.stats();
+
+    const auto failed = net.allocate(16 << 10, 64);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), memory_error_t::out_of_region_budget);
+
+    const memory_stats_t after = root.stats();
+    EXPECT_EQ(after.bytes_in_use, before.bytes_in_use);
+    EXPECT_EQ(after.bytes_cached, before.bytes_cached);
+    EXPECT_EQ(after.bytes_mmap, before.bytes_mmap);
+    EXPECT_EQ(after.heap_bytes, before.heap_bytes);
+    EXPECT_EQ(after.total_resident, before.total_resident);
+    EXPECT_LE(after.bytes_cached, cfg.thread_cache_cap * cfg.chunk_bytes);
+    expect_reconciled(root);
+
+    EXPECT_TRUE(net.deallocate(*ok, 8 << 10, 64).has_value());
+    expect_reconciled(root);
+}
+
+TEST(RecoveryInvariants, RecoveryAfterScopeResetSucceeds)
+{
+    // X3
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{4096});
+
+    bool saw_failure = false;
+    for (std::size_t i = 0; i < 16; ++i)
+    {
+        const memory_stats_t before = root.stats();
+        const auto r = try_alloc(scope, 1024, 16);
+        if (!r)
+        {
+            EXPECT_EQ(r.error(), memory_error_t::out_of_scope_budget);
+            EXPECT_EQ(root.stats().total_resident, before.total_resident);
+            saw_failure = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(saw_failure);
+    expect_reconciled(root);
+
+    const auto reset = scope.reset();
+    ASSERT_TRUE(reset.has_value());
+    expect_reconciled(root);
+
+    const auto retry = try_alloc(scope, 1024, 16);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(scope.deallocate(*retry, 1024, 16).has_value());
+    expect_reconciled(root);
+}
+
+TEST(ModelCheckedInvariants, FixedSeedRandomOpsReconcileEveryStep)
+{
+    const trace_result_t result = run_trace(0x9E3779B97F4A7C15ULL, 3000);
+    EXPECT_GT(result.allocations, 0u);
+    EXPECT_GT(result.failures, 0u);
+    EXPECT_GE(result.stats.allocations, result.stats.deallocations);
+}
+
+TEST(ModelCheckedInvariants, DeterministicRelativeOffsetsAndStats)
+{
+    constexpr std::uint64_t kSeed = 0xD1B54A32D192ED03ULL;
+    constexpr std::size_t kSteps = 600;
+    const trace_result_t first = run_trace(kSeed, kSteps);
+    const trace_result_t second = run_trace(kSeed, kSteps);
+
+    // ASLR affects absolute mmap addresses, not relative offsets or stats.
+    EXPECT_EQ(first.offset_hash, second.offset_hash);
+    EXPECT_EQ(first.allocations, second.allocations);
+    EXPECT_EQ(first.failures, second.failures);
+
+    constexpr std::array<std::size_t memory_stats_t::*, 10> kFields{
+        &memory_stats_t::bytes_in_use,   &memory_stats_t::bytes_cached,
+        &memory_stats_t::bytes_mmap,     &memory_stats_t::heap_bytes,
+        &memory_stats_t::total_resident, &memory_stats_t::peak_resident,
+        &memory_stats_t::chunks,         &memory_stats_t::slabs,
+        &memory_stats_t::allocations,    &memory_stats_t::deallocations};
+    for (const auto field : kFields)
+    {
+        EXPECT_EQ(first.stats.*field, second.stats.*field);
+    }
+    EXPECT_STREQ(first.stats.region_name, second.stats.region_name);
+    EXPECT_EQ(first.stats.scope_depth, second.stats.scope_depth);
+}
+
+TEST(ModelCheckedInvariants, BoundaryMatrix)
+{
+    const memory_config_t cfg = small_config();
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{2 << 20});
+
+    const std::array<std::size_t, 17> kSizes{0,
+                                             1,
+                                             alignof(std::max_align_t),
+                                             cfg.small_threshold - 1,
+                                             cfg.small_threshold,
+                                             cfg.small_threshold + 1,
+                                             cfg.medium_threshold - 1,
+                                             cfg.medium_threshold,
+                                             cfg.medium_threshold + 1,
+                                             cfg.large_pool_max - 1,
+                                             cfg.large_pool_max,
+                                             cfg.large_pool_max + 1,
+                                             cfg.chunk_bytes - 1,
+                                             cfg.chunk_bytes,
+                                             cfg.chunk_bytes + 1,
+                                             1 << 19,
+                                             1 << 20};
+    constexpr std::array<std::size_t, 13> kAlignments{1,   2,   4,   8,    16,   32,  64,
+                                                      128, 256, 512, 1024, 2048, 4096};
+
+    for (const std::size_t size : kSizes)
+    {
+        for (const std::size_t alignment : kAlignments)
+        {
+            const memory_stats_t before = root.stats();
+            const auto r = net.allocate(size, alignment);
+            if (r)
+            {
+                expect_aligned(*r, alignment);
+                fill_pattern(*r, size, std::byte{0x11});
+                EXPECT_TRUE(net.deallocate(*r, size, alignment).has_value());
+            }
+            else
+            {
+                EXPECT_TRUE(is_budget_error(r.error()))
+                    << "unexpected error " << static_cast<int>(r.error()) << " for size=" << size
+                    << " alignment=" << alignment;
+                EXPECT_EQ(root.stats().bytes_in_use, before.bytes_in_use);
+                EXPECT_EQ(root.stats().total_resident, before.total_resident);
+            }
+            expect_reconciled(root);
+            EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+        }
+    }
+}
+
+} // namespace micro::memory::invariants
