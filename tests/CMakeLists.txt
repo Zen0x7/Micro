@@ -18,6 +18,10 @@ function(micro_add_test_target _name)
     $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--as-needed>
   )
 
+  if(NOT MICRO_EMULATED)
+    target_compile_definitions(${_name} PRIVATE MICRO_NATIVE_ARCH)
+  endif()
+
   if(MICRO_TSAN)
     # Clang does not predefine __SANITIZE_THREAD__; the death-test guards in
     # test_memory.cpp rely on it to skip death tests under TSan.

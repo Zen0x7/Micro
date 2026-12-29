@@ -20,6 +20,7 @@ endif()
 option(MICRO_BUILD_TESTS "Build the test suite" OFF)
 option(MICRO_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
 option(MICRO_MEMORY_DEBUG "Enable out-of-line memory debug instrumentation" OFF)
+option(MICRO_EMULATED "Build under QEMU user-mode emulation" OFF)
 
 include(CheckCXXCompilerFlag)
 

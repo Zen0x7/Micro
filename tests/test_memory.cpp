@@ -1772,7 +1772,7 @@ TEST(ModelCheckedInvariants, DeterministicRelativeOffsetsAndStats)
     // Relative offsets are deterministic on native x86_64/arm64; QEMU user-mode
     // and sanitizer shadow layouts can vary mmap base alignment across runs.
     // Stats and allocation outcomes are always asserted below.
-#if !defined(MICRO_TESTS_INSTRUMENTED) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(MICRO_NATIVE_ARCH) && !defined(MICRO_TESTS_INSTRUMENTED)
     EXPECT_EQ(first.offset_hash, second.offset_hash);
 #endif
     EXPECT_EQ(first.allocations, second.allocations);

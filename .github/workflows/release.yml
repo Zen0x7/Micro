@@ -64,6 +64,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -96,6 +97,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -128,6 +130,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -160,6 +163,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -192,6 +196,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \

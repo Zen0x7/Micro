@@ -38,6 +38,7 @@ jobs:
             SECONDS=0
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
@@ -90,6 +91,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
@@ -121,6 +123,7 @@ jobs:
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
+              -DMICRO_EMULATED=ON \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="-std=c++23 -fsanitize=undefined -g -O1" \
