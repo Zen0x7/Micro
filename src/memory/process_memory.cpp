@@ -137,7 +137,8 @@ template <> class region_guard_t<thread_safe_t>
 
 template <class Policy>
 process_memory_t<Policy>::process_memory_t(memory_config_t cfg) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<process_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<process_memory_t>()),
+      lifecycle_{detail::make_cleanup<process_memory_t>(this), this}
 {
     auto& handle = init_core_handle(storage_);
     if (!detail::core_init<Policy>(handle, cfg, &handle, std::string_view{}, 0,
@@ -147,7 +148,7 @@ process_memory_t<Policy>::process_memory_t(memory_config_t cfg) noexcept
     }
 }
 
-template <class Policy> process_memory_t<Policy>::~process_memory_t()
+template <class Policy> auto process_memory_t<Policy>::cleanup_resources() noexcept -> void
 {
     destroy_regions();
     shutdown();

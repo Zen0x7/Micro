@@ -23,7 +23,8 @@ template <class Policy = thread_safe_t> class region_t : public detail::pmr_reso
     static_assert(memory_policy<Policy>);
 
   public:
-    ~region_t() override;
+    ~region_t() override = default;
+    auto cleanup_resources() noexcept -> void;
     region_t(const region_t&) = delete;
     auto operator=(const region_t&) -> region_t& = delete;
     region_t(region_t&&) = delete;
@@ -55,6 +56,7 @@ template <class Policy = thread_safe_t> class region_t : public detail::pmr_reso
                       budget_t budget) noexcept;
 
     alignas(std::max_align_t) detail::region_storage<Policy> storage_;
+    detail::lifecycle_guard_t lifecycle_;
 };
 
 } // namespace micro::memory

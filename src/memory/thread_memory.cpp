@@ -37,7 +37,8 @@ auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handl
 template <class Policy>
 template <class RegionPolicy>
 thread_memory_t<Policy>::thread_memory_t(region_t<RegionPolicy>& region) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>()),
+      lifecycle_{detail::make_cleanup<thread_memory_t>(this), this}
 {
     auto& handle = init_core_handle(storage_);
     auto& parent_handle = core_handle_of(region.storage_);
@@ -48,7 +49,7 @@ thread_memory_t<Policy>::thread_memory_t(region_t<RegionPolicy>& region) noexcep
     }
 }
 
-template <class Policy> thread_memory_t<Policy>::~thread_memory_t()
+template <class Policy> auto thread_memory_t<Policy>::cleanup_resources() noexcept -> void
 {
     auto& handle = core_handle_of(storage_);
     if (handle.initialized)
@@ -59,7 +60,8 @@ template <class Policy> thread_memory_t<Policy>::~thread_memory_t()
 
 template <class Policy>
 thread_memory_t<Policy>::thread_memory_t(thread_memory_t&& other) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>()),
+      lifecycle_{detail::make_cleanup<thread_memory_t>(this), this}
 {
     auto& src = core_handle_of(other.storage_);
     auto& dst = init_core_handle(storage_);

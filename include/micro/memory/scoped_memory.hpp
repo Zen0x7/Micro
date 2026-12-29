@@ -22,7 +22,8 @@ template <class Policy = single_thread_t> class scoped_memory_t : public detail:
   public:
     explicit scoped_memory_t(thread_memory_t<Policy>& parent) noexcept;
     explicit scoped_memory_t(scoped_memory_t<Policy>& parent) noexcept;
-    ~scoped_memory_t() override;
+    ~scoped_memory_t() override = default;
+    auto cleanup_resources() noexcept -> void;
     scoped_memory_t(const scoped_memory_t&) = delete;
     auto operator=(const scoped_memory_t&) -> scoped_memory_t& = delete;
     scoped_memory_t(scoped_memory_t&& other) noexcept;
@@ -49,6 +50,7 @@ template <class Policy = single_thread_t> class scoped_memory_t : public detail:
     scoped_memory_t(scoped_memory_t<Policy>& parent, budget_t budget) noexcept;
 
     alignas(std::max_align_t) detail::scoped_memory_storage<Policy> storage_;
+    detail::lifecycle_guard_t lifecycle_;
 };
 
 } // namespace micro::memory

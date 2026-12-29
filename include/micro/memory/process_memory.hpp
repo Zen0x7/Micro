@@ -22,7 +22,8 @@ template <class Policy = thread_safe_t> class process_memory_t : public detail::
 
   public:
     explicit process_memory_t(memory_config_t cfg = {}) noexcept;
-    ~process_memory_t() override;
+    ~process_memory_t() override = default;
+    auto cleanup_resources() noexcept -> void;
     process_memory_t(const process_memory_t&) = delete;
     auto operator=(const process_memory_t&) -> process_memory_t& = delete;
     process_memory_t(process_memory_t&&) = delete;
@@ -63,6 +64,7 @@ template <class Policy = thread_safe_t> class process_memory_t : public detail::
 
     alignas(std::max_align_t) detail::process_memory_storage<Policy> storage_;
     region_block_t* region_blocks_ = nullptr;
+    detail::lifecycle_guard_t lifecycle_;
 };
 
 } // namespace micro::memory

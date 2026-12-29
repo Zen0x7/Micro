@@ -58,7 +58,8 @@ auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handl
 template <class Policy>
 region_t<Policy>::region_t(process_memory_t<Policy>& parent, std::string_view name,
                            budget_t budget) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<region_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<region_t>()),
+      lifecycle_{detail::make_cleanup<region_t>(this), this}
 {
     auto& handle = init_core_handle(storage_);
     auto& parent_handle = core_handle_of(parent.storage_);
@@ -69,7 +70,7 @@ region_t<Policy>::region_t(process_memory_t<Policy>& parent, std::string_view na
     }
 }
 
-template <class Policy> region_t<Policy>::~region_t()
+template <class Policy> auto region_t<Policy>::cleanup_resources() noexcept -> void
 {
     detail::core_unregister(core_handle_of(storage_));
 }

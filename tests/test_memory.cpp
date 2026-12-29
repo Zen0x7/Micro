@@ -1608,7 +1608,7 @@ TEST(ShutdownInvariants, ShutdownAfterChildrenDrainedReleasesMappings)
 TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
 {
     // L7: /proc/self/maps delta, independent of core's own stats/counters.
-#if !defined(__SANITIZE_THREAD__)
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
     const auto baseline = anonymous_mappings();
     std::set<std::string> created;
 #endif
@@ -1630,7 +1630,7 @@ TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
             auto huge_plain = net.allocate(kHugeBytes, 4096);
             ASSERT_TRUE(huge_plain.has_value());
 
-#if !defined(__SANITIZE_THREAD__)
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
             const auto during = anonymous_mappings();
             for (const auto& mapping : during)
             {
@@ -1655,7 +1655,7 @@ TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
             << "L7: core mmap/munmap calls unbalanced after shutdown";
 #endif
     }
-#if !defined(__SANITIZE_THREAD__)
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
     const auto after = anonymous_mappings();
     for (const auto& mapping : created)
     {

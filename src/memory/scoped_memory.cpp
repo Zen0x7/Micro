@@ -45,7 +45,7 @@ scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t<Policy>& parent) noexce
 {
 }
 
-template <class Policy> scoped_memory_t<Policy>::~scoped_memory_t()
+template <class Policy> auto scoped_memory_t<Policy>::cleanup_resources() noexcept -> void
 {
     auto& handle = core_handle_of(storage_);
     if (handle.initialized)
@@ -66,7 +66,8 @@ template <class Policy> scoped_memory_t<Policy>::~scoped_memory_t()
 
 template <class Policy>
 scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t&& other) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>()),
+      lifecycle_{detail::make_cleanup<scoped_memory_t>(this), this}
 {
     auto& src = core_handle_of(other.storage_);
     auto& dst = init_core_handle(storage_);
@@ -107,7 +108,8 @@ auto scoped_memory_t<Policy>::reset() noexcept -> std::expected<void, memory_err
 
 template <class Policy>
 scoped_memory_t<Policy>::scoped_memory_t(thread_memory_t<Policy>& parent, budget_t budget) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>()),
+      lifecycle_{detail::make_cleanup<scoped_memory_t>(this), this}
 {
     auto& parent_handle = core_handle_of(parent.storage_);
     auto& handle = init_core_handle(storage_);
@@ -120,7 +122,8 @@ scoped_memory_t<Policy>::scoped_memory_t(thread_memory_t<Policy>& parent, budget
 
 template <class Policy>
 scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t<Policy>& parent, budget_t budget) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>()),
+      lifecycle_{detail::make_cleanup<scoped_memory_t>(this), this}
 {
     auto& parent_handle = core_handle_of(parent.storage_);
     auto& handle = init_core_handle(storage_);

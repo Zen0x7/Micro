@@ -96,6 +96,47 @@ template <class Derived>
             .is_equal = &pmr_dispatch_impl<Derived>::is_equal};
 }
 
+struct lifecycle_guard_t
+{
+    lifecycle_guard_t(void (*cleanup_fn)(void* owner) noexcept, void* self) noexcept
+        : cleanup(cleanup_fn), owner(self)
+    {
+    }
+
+    lifecycle_guard_t(const lifecycle_guard_t&) = delete;
+    auto operator=(const lifecycle_guard_t&) -> lifecycle_guard_t& = delete;
+    lifecycle_guard_t(lifecycle_guard_t&&) = delete;
+    auto operator=(lifecycle_guard_t&&) -> lifecycle_guard_t& = delete;
+
+    ~lifecycle_guard_t() noexcept;
+
+    void (*cleanup)(void* owner) noexcept = nullptr;
+    void* owner = nullptr;
+};
+
+inline lifecycle_guard_t::~lifecycle_guard_t() noexcept
+{
+    if (cleanup != nullptr)
+    {
+        cleanup(owner);
+    }
+}
+
+template <class Derived> struct lifecycle_cleanup_impl
+{
+    static auto cleanup(void* owner) noexcept -> void
+    {
+        static_cast<Derived*>(owner)->cleanup_resources();
+    }
+};
+
+template <class Derived>
+[[nodiscard]] auto make_cleanup(void* owner) noexcept -> void (*)(void*) noexcept
+{
+    (void)owner;
+    return &lifecycle_cleanup_impl<Derived>::cleanup;
+}
+
 } // namespace micro::memory::detail
 
 #endif // MICRO_MEMORY_DETAIL_PMR_BASE_HPP
