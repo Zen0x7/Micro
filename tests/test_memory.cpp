@@ -925,9 +925,15 @@ TEST(FragmentationInvariants, NonSecretScopeResetIsOOne)
     EXPECT_EQ(deltas[0].lock_acquisitions, deltas[1].lock_acquisitions)
         << "F4: reset lock acquisitions scaled with object count";
 #endif
+#if !defined(MICRO_TESTS_INSTRUMENTED)
     const auto small_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[0]).count();
     const auto large_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[1]).count();
     EXPECT_LT(large_ns, small_ns * 8 + 5000000) << "F4: reset time scaled with object count";
+#else
+    // Emulated/instrumented builds: rely on the exact Debug counter proof above.
+    EXPECT_GT(elapsed[0].count(), 0);
+    EXPECT_GT(elapsed[1].count(), 0);
+#endif
 }
 
 TEST(FragmentationInvariants, HugeMmapBaselineAndWarmLargePool)

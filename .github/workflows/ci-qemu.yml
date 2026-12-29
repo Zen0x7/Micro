@@ -91,7 +91,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
