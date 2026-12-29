@@ -1769,9 +1769,10 @@ TEST(ModelCheckedInvariants, DeterministicRelativeOffsetsAndStats)
     const trace_result_t first = run_trace(kSeed, kSteps);
     const trace_result_t second = run_trace(kSeed, kSteps);
 
-    // ASLR affects absolute mmap addresses, not relative offsets or stats;
-    // TSan shadow layout can change relative offsets, so hash only uninstrumented.
-#if !defined(MICRO_TESTS_INSTRUMENTED)
+    // Relative offsets are deterministic on native x86_64/arm64; QEMU user-mode
+    // and sanitizer shadow layouts can vary mmap base alignment across runs.
+    // Stats and allocation outcomes are always asserted below.
+#if !defined(MICRO_TESTS_INSTRUMENTED) && (defined(__x86_64__) || defined(__aarch64__))
     EXPECT_EQ(first.offset_hash, second.offset_hash);
 #endif
     EXPECT_EQ(first.allocations, second.allocations);
