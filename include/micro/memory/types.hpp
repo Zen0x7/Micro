@@ -3,8 +3,10 @@
 #ifndef MICRO_MEMORY_TYPES_HPP
 #define MICRO_MEMORY_TYPES_HPP
 
+#include <array>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory_resource>
 #include <span>
@@ -12,6 +14,16 @@
 
 namespace micro::memory
 {
+
+inline constexpr std::size_t kChunkBytesExponent = 20;
+inline constexpr std::size_t kSmallThresholdExponent = 12;
+inline constexpr std::size_t kMediumThresholdExponent = 16;
+inline constexpr std::size_t kLargePoolMaxExponent = 21;
+inline constexpr std::size_t kMaxRssExponent = 30;
+inline constexpr std::size_t kDefaultSlabsPerClass = 4;
+inline constexpr std::size_t kDefaultThreadCacheCap = 8;
+inline constexpr std::size_t kDefaultGrowthFactor = 2;
+inline constexpr std::size_t kRegionNameBytes = 32;
 
 struct single_thread_t
 {
@@ -38,7 +50,7 @@ struct budget_t
     std::size_t bytes; // 0 = inherit parent remaining budget
 };
 
-enum class segment_origin_t
+enum class segment_origin_t : std::uint8_t
 {
     root_chunk,
     large_pool,
@@ -46,7 +58,7 @@ enum class segment_origin_t
     handler_supplied
 };
 
-enum class memory_error_t
+enum class memory_error_t : std::uint8_t
 {
     exhausted,
     out_of_scope_budget,
@@ -78,15 +90,15 @@ auto default_size_classes() noexcept -> std::span<const std::size_t>;
 
 struct memory_config_t
 {
-    std::size_t chunk_bytes = 1 << 20;
-    std::size_t small_threshold = 1 << 12;
-    std::size_t medium_threshold = 1 << 16;
-    std::size_t large_pool_max = 1 << 21;
+    std::size_t chunk_bytes = std::size_t{1} << kChunkBytesExponent;
+    std::size_t small_threshold = std::size_t{1} << kSmallThresholdExponent;
+    std::size_t medium_threshold = std::size_t{1} << kMediumThresholdExponent;
+    std::size_t large_pool_max = std::size_t{1} << kLargePoolMaxExponent;
     std::span<const std::size_t> size_classes = default_size_classes();
-    std::size_t slabs_per_class = 4;
-    std::size_t thread_cache_cap = 8;
-    std::size_t max_rss_bytes = 1 << 30;
-    std::size_t growth_factor = 2;
+    std::size_t slabs_per_class = kDefaultSlabsPerClass;
+    std::size_t thread_cache_cap = kDefaultThreadCacheCap;
+    std::size_t max_rss_bytes = std::size_t{1} << kMaxRssExponent;
+    std::size_t growth_factor = kDefaultGrowthFactor;
     failure_handler_t on_exhausted = &default_exhaustion_handler;
 };
 
@@ -96,7 +108,7 @@ struct memory_stats_t
     std::size_t heap_bytes;
     std::size_t total_resident;
     std::size_t peak_resident, chunks, slabs, allocations, deallocations;
-    char region_name[32];
+    std::array<char, kRegionNameBytes> region_name;
     std::size_t scope_depth;
 };
 
@@ -104,6 +116,7 @@ class memory_bound_t
 {
   public:
     explicit memory_bound_t(std::pmr::memory_resource& res) noexcept;
+    ~memory_bound_t() = default;
     memory_bound_t(const memory_bound_t&) = delete;
     auto operator=(const memory_bound_t&) -> memory_bound_t& = delete;
     memory_bound_t(memory_bound_t&&) noexcept = default;

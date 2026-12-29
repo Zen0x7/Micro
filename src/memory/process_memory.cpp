@@ -4,9 +4,13 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <micro/memory/process_memory.hpp>
 #include <micro/memory/region.hpp>
 #include <new>
+#include <span>
+#include <string_view>
+#include <sys/mman.h>
 
 namespace micro::memory
 {
@@ -14,93 +18,130 @@ namespace micro::memory
 namespace
 {
 
-inline constexpr std::size_t kMaxRegions = 64;
+inline constexpr std::size_t kRegionBlockSlots = 16;
 
-class spin_lock_t
+template <class Storage>
+auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
+{
+    static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
+                  detail::storage_bytes);
+    const auto raw = static_cast<std::size_t>(detail::ptr_addr(storage.state.data()));
+    const auto aligned = detail::align_up(raw, alignof(detail::core_handle_t));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return reinterpret_cast<detail::core_handle_t*>(detail::addr_ptr(aligned));
+}
+
+template <class Storage>
+auto core_handle_ptr(const Storage& storage) noexcept -> const detail::core_handle_t*
+{
+    static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
+                  detail::storage_bytes);
+    const auto raw = static_cast<std::size_t>(detail::ptr_addr(storage.state.data()));
+    const auto aligned = detail::align_up(raw, alignof(detail::core_handle_t));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return reinterpret_cast<const detail::core_handle_t*>(detail::addr_ptr(aligned));
+}
+
+template <class Storage>
+auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
+{
+    return *std::construct_at(core_handle_ptr(storage));
+}
+
+template <class Storage>
+auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
+{
+    return *std::launder(core_handle_ptr(storage));
+}
+
+template <class Storage>
+auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handle_t&
+{
+    return *std::launder(core_handle_ptr(storage));
+}
+
+inline constexpr std::size_t kRegionSpinBudget = 64;
+
+template <class Policy> class region_guard_t;
+
+template <> class region_guard_t<single_thread_t>
 {
   public:
-    auto lock() noexcept -> void
+    explicit region_guard_t(detail::sync_members<single_thread_t>& sync) noexcept
     {
-        while (flag_.test_and_set(std::memory_order_acquire))
-        {
-            while (flag_.test(std::memory_order_relaxed))
-            {
-            }
-        }
+        (void)sync;
     }
 
-    auto unlock() noexcept -> void
+    region_guard_t(const region_guard_t&) = delete;
+    auto operator=(const region_guard_t&) -> region_guard_t& = delete;
+    region_guard_t(region_guard_t&&) = delete;
+    auto operator=(region_guard_t&&) -> region_guard_t& = delete;
+    ~region_guard_t() = default;
+};
+
+template <> class region_guard_t<lock_free_t>
+{
+  public:
+    explicit region_guard_t(detail::sync_members<lock_free_t>& sync) noexcept : flag_(&sync.spin)
     {
-        flag_.clear(std::memory_order_release);
+        for (std::size_t attempt = 0; attempt < kRegionSpinBudget; ++attempt)
+        {
+            if (!flag_->test_and_set(std::memory_order_acquire))
+            {
+                held_ = true;
+                return;
+            }
+        }
+        std::abort();
+    }
+
+    region_guard_t(const region_guard_t&) = delete;
+    auto operator=(const region_guard_t&) -> region_guard_t& = delete;
+    region_guard_t(region_guard_t&&) = delete;
+    auto operator=(region_guard_t&&) -> region_guard_t& = delete;
+
+    ~region_guard_t()
+    {
+        if (held_)
+        {
+            flag_->clear(std::memory_order_release);
+        }
     }
 
   private:
-    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::atomic_flag* flag_;
+    bool held_ = false;
 };
 
-struct guard_t
+template <> class region_guard_t<thread_safe_t>
 {
-    explicit guard_t(spin_lock_t& lock) noexcept : lock_(&lock)
+  public:
+    explicit region_guard_t(detail::sync_members<thread_safe_t>& sync) noexcept : mutex_(&sync.mutex)
     {
-        lock_->lock();
+        mutex_->lock();
     }
 
-    guard_t(const guard_t&) = delete;
-    auto operator=(const guard_t&) -> guard_t& = delete;
+    region_guard_t(const region_guard_t&) = delete;
+    auto operator=(const region_guard_t&) -> region_guard_t& = delete;
+    region_guard_t(region_guard_t&&) = delete;
+    auto operator=(region_guard_t&&) -> region_guard_t& = delete;
 
-    ~guard_t()
+    ~region_guard_t()
     {
-        lock_->unlock();
+        mutex_->unlock();
     }
 
-    spin_lock_t* lock_;
+  private:
+    std::recursive_mutex* mutex_;
 };
-
-template <class Policy> struct region_table_t
-{
-    struct slot_t
-    {
-        alignas(region_t<Policy>) std::byte storage[sizeof(region_t<Policy>)]{};
-        const detail::core_state_t* owner = nullptr;
-        region_t<Policy>* ptr = nullptr;
-    };
-
-    slot_t slots[kMaxRegions]{};
-    spin_lock_t lock{};
-};
-
-template <class Policy> region_table_t<Policy> g_region_tables{};
-
-template <class Policy>
-auto core_state_of(detail::process_memory_storage<Policy>& storage) noexcept
-    -> detail::core_state_t&
-{
-    return *std::launder(reinterpret_cast<detail::core_state_t*>(storage.state));
-}
-
-template <class Policy> auto destroy_regions(const detail::core_state_t& root) noexcept -> void
-{
-    auto& table = g_region_tables<Policy>;
-    guard_t guard(table.lock);
-    for (auto& slot : table.slots)
-    {
-        if (slot.ptr != nullptr && slot.owner == &root)
-        {
-            slot.ptr->~region_t<Policy>();
-            slot.ptr = nullptr;
-            slot.owner = nullptr;
-        }
-    }
-}
 
 } // namespace
 
 template <class Policy> process_memory_t<Policy>::process_memory_t(memory_config_t cfg) noexcept
 {
-    ::new (static_cast<void*>(storage_.state)) detail::core_state_t{};
-    auto& state = core_state_of(storage_);
-    if (!detail::core_init(state, cfg, &state, std::string_view{}, 0,
-                           detail::core_owner_kind_t::root, nullptr))
+    auto& handle = init_core_handle(storage_);
+    if (!detail::core_init<Policy>(handle, cfg, &handle, std::string_view{}, 0,
+                                   detail::core_owner_kind_t::root, nullptr))
     {
         std::abort();
     }
@@ -108,83 +149,130 @@ template <class Policy> process_memory_t<Policy>::process_memory_t(memory_config
 
 template <class Policy> process_memory_t<Policy>::~process_memory_t()
 {
-    destroy_regions<Policy>(core_state_of(storage_));
+    destroy_regions();
     shutdown();
+}
+
+template <class Policy>
+auto process_memory_t<Policy>::make_region_block() noexcept -> region_block_t*
+{
+    constexpr std::size_t kSlotAlign = alignof(std::max_align_t);
+    static_assert(alignof(region_t<Policy>) <= kSlotAlign);
+    constexpr std::size_t kSlotsOffset = detail::align_up(sizeof(region_block_t), kSlotAlign);
+    constexpr std::size_t kStride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
+    constexpr std::size_t kMapBytes = kSlotsOffset + (kRegionBlockSlots * kStride);
+
+    void* base = ::mmap(nullptr, kMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+                        0);
+    if (base == MAP_FAILED)
+    {
+        return nullptr;
+    }
+    auto* bytes = static_cast<std::byte*>(base);
+    auto* block = std::construct_at(static_cast<region_block_t*>(base));
+    block->slots = std::span<std::byte>(bytes, kMapBytes).subspan(kSlotsOffset).data();
+    block->capacity = kRegionBlockSlots;
+    block->map_bytes = kMapBytes;
+    return block;
+}
+
+template <class Policy>
+auto process_memory_t<Policy>::region_at(region_block_t& block, std::size_t index) noexcept
+    -> region_t<Policy>&
+{
+    constexpr std::size_t kSlotAlign = alignof(std::max_align_t);
+    const std::size_t stride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
+    std::byte* slot = std::span<std::byte>(block.slots, (block.capacity * stride))
+                          .subspan(index * stride, sizeof(region_t<Policy>))
+                          .data();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return *std::launder(reinterpret_cast<region_t<Policy>*>(slot));
+}
+
+template <class Policy> auto process_memory_t<Policy>::destroy_regions() noexcept -> void
+{
+    region_block_t* block = region_blocks_;
+    while (block != nullptr)
+    {
+        region_block_t* next = block->next;
+        for (std::size_t index = block->used; index > 0; --index)
+        {
+            std::destroy_at(std::addressof(region_at(*block, index - 1)));
+        }
+        const std::size_t map_bytes = block->map_bytes;
+        (void)::munmap(static_cast<void*>(block), map_bytes);
+        block = next;
+    }
+    region_blocks_ = nullptr;
 }
 
 template <class Policy>
 auto process_memory_t<Policy>::region(std::string_view name, budget_t budget) -> region_t<Policy>&
 {
-    auto& root = core_state_of(storage_);
-    auto& table = g_region_tables<Policy>;
-    region_t<Policy>* created = nullptr;
+    region_guard_t<Policy> guard(storage_);
+    region_block_t* block = region_blocks_;
+    while (block != nullptr && block->used == block->capacity)
     {
-        guard_t guard(table.lock);
-        for (auto& slot : table.slots)
+        block = block->next;
+    }
+    if (block == nullptr)
+    {
+        block = make_region_block();
+        if (block == nullptr)
         {
-            if (slot.ptr != nullptr)
-            {
-                continue;
-            }
-            auto* r =
-                ::new (static_cast<void*>(slot.storage)) region_t<Policy>(*this, name, budget);
-            auto& rstate =
-                *std::launder(reinterpret_cast<detail::core_state_t*>(r->storage_.state));
-            if (!detail::core_init(rstate, root.config, &rstate, name, budget.bytes,
-                                   detail::core_owner_kind_t::region, &root))
-            {
-                r->~region_t<Policy>();
-                std::abort();
-            }
-            slot.owner = &root;
-            slot.ptr = r;
-            created = r;
-            break;
+            std::abort();
         }
+        block->next = region_blocks_;
+        region_blocks_ = block;
     }
-    if (created == nullptr)
-    {
-        std::abort();
-    }
+    constexpr std::size_t kSlotAlign = alignof(std::max_align_t);
+    const std::size_t stride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
+    std::byte* slot = std::span<std::byte>(block->slots, (block->capacity * stride))
+                          .subspan(block->used * stride, sizeof(region_t<Policy>))
+                          .data();
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    auto* created = ::new (slot) region_t<Policy>(*this, name, budget);
+    block->used += 1;
     return *created;
 }
 
 template <class Policy> auto process_memory_t<Policy>::close() noexcept -> void
 {
-    detail::core_close(core_state_of(storage_));
+    detail::core_close(core_handle_of(storage_));
 }
 
 template <class Policy> auto process_memory_t<Policy>::shutdown() noexcept -> void
 {
-    detail::core_shutdown(core_state_of(storage_));
+    detail::core_shutdown(core_handle_of(storage_));
 }
 
 template <class Policy> auto process_memory_t<Policy>::stats() const noexcept -> memory_stats_t
 {
-    return detail::core_stats(
-        *std::launder(reinterpret_cast<const detail::core_state_t*>(storage_.state)));
+    return detail::core_stats(core_handle_of(storage_));
 }
 
 template <class Policy>
 auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void*, memory_error_t>
 {
-    return detail::core_allocate(core_state_of(storage_), bytes, alignment, false);
+    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, false);
 }
 
 template <class Policy>
 auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
-                                        secret_t) noexcept -> std::expected<void*, memory_error_t>
+                                        secret_t secret) noexcept
+    -> std::expected<void*, memory_error_t>
 {
-    return detail::core_allocate(core_state_of(storage_), bytes, alignment, true);
+    (void)secret;
+    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, true);
 }
 
 template <class Policy>
-auto process_memory_t<Policy>::deallocate(void* p, std::size_t bytes,
+auto process_memory_t<Policy>::deallocate(void* ptr, std::size_t bytes,
                                           std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
-    return detail::core_deallocate(core_state_of(storage_), p, bytes, alignment);
+    return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
 }
 
 template <class Policy>
@@ -199,10 +287,14 @@ auto process_memory_t<Policy>::do_allocate(std::size_t bytes, std::size_t alignm
 }
 
 template <class Policy>
-auto process_memory_t<Policy>::do_deallocate(void* p, std::size_t bytes,
+auto process_memory_t<Policy>::do_deallocate(void* ptr, std::size_t bytes,
                                              std::size_t alignment) -> void
 {
-    (void)deallocate(p, bytes, alignment);
+    const auto result = deallocate(ptr, bytes, alignment);
+    if (!result)
+    {
+        std::abort();
+    }
 }
 
 template <class Policy>

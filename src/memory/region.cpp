@@ -3,10 +3,12 @@
 #include "detail/core.hpp"
 
 #include <cstdlib>
+#include <memory>
 #include <micro/memory/process_memory.hpp>
 #include <micro/memory/region.hpp>
 #include <micro/memory/thread_memory.hpp>
 #include <new>
+#include <string_view>
 
 namespace micro::memory
 {
@@ -14,10 +16,44 @@ namespace micro::memory
 namespace
 {
 
-template <class Policy>
-auto core_state_of(detail::region_storage<Policy>& storage) noexcept -> detail::core_state_t&
+template <class Storage>
+auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
 {
-    return *std::launder(reinterpret_cast<detail::core_state_t*>(storage.state));
+    static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
+                  detail::storage_bytes);
+    const auto raw = static_cast<std::size_t>(detail::ptr_addr(storage.state.data()));
+    const auto aligned = detail::align_up(raw, alignof(detail::core_handle_t));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return reinterpret_cast<detail::core_handle_t*>(detail::addr_ptr(aligned));
+}
+
+template <class Storage>
+auto core_handle_ptr(const Storage& storage) noexcept -> const detail::core_handle_t*
+{
+    static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
+                  detail::storage_bytes);
+    const auto raw = static_cast<std::size_t>(detail::ptr_addr(storage.state.data()));
+    const auto aligned = detail::align_up(raw, alignof(detail::core_handle_t));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return reinterpret_cast<const detail::core_handle_t*>(detail::addr_ptr(aligned));
+}
+
+template <class Storage>
+auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
+{
+    return *std::construct_at(core_handle_ptr(storage));
+}
+
+template <class Storage>
+auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
+{
+    return *std::launder(core_handle_ptr(storage));
+}
+
+template <class Storage>
+auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handle_t&
+{
+    return *std::launder(core_handle_ptr(storage));
 }
 
 } // namespace
@@ -26,28 +62,28 @@ template <class Policy>
 region_t<Policy>::region_t(process_memory_t<Policy>& parent, std::string_view name,
                            budget_t budget) noexcept
 {
-    (void)parent;
-    (void)name;
-    (void)budget;
-    // process_memory_t::region() is a friend and calls core_init() with the root state;
-    // region_t has no access to process_memory_t::storage_.
-    ::new (static_cast<void*>(storage_.state)) detail::core_state_t{};
+    auto& handle = init_core_handle(storage_);
+    auto& parent_handle = core_handle_of(parent.storage_);
+    if (!detail::core_init<Policy>(handle, parent_handle.root->config, &handle, name, budget.bytes,
+                                   detail::core_owner_kind_t::region, &parent_handle))
+    {
+        std::abort();
+    }
 }
 
 template <class Policy> region_t<Policy>::~region_t()
 {
-    detail::core_unregister(core_state_of(storage_));
+    detail::core_unregister(core_handle_of(storage_));
 }
 
 template <class Policy> auto region_t<Policy>::name() const noexcept -> const char*
 {
-    return std::launder(reinterpret_cast<const detail::core_state_t*>(storage_.state))->name;
+    return core_handle_of(storage_).name.data();
 }
 
 template <class Policy> auto region_t<Policy>::budget() const noexcept -> budget_t
 {
-    return budget_t{
-        std::launder(reinterpret_cast<const detail::core_state_t*>(storage_.state))->budget};
+    return budget_t{core_handle_of(storage_).budget};
 }
 
 template <class Policy>
@@ -59,29 +95,29 @@ auto region_t<Policy>::thread() noexcept -> thread_memory_t<ThreadPolicy>
 
 template <class Policy> auto region_t<Policy>::stats() const noexcept -> memory_stats_t
 {
-    return detail::core_stats(
-        *std::launder(reinterpret_cast<const detail::core_state_t*>(storage_.state)));
+    return detail::core_stats(core_handle_of(storage_));
 }
 
 template <class Policy>
 auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void*, memory_error_t>
 {
-    return detail::core_allocate(core_state_of(storage_), bytes, alignment, false);
+    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, false);
 }
 
 template <class Policy>
 auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
-                                secret_t) noexcept -> std::expected<void*, memory_error_t>
+                                secret_t secret) noexcept -> std::expected<void*, memory_error_t>
 {
-    return detail::core_allocate(core_state_of(storage_), bytes, alignment, true);
+    (void)secret;
+    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, true);
 }
 
 template <class Policy>
-auto region_t<Policy>::deallocate(void* p, std::size_t bytes, std::size_t alignment) noexcept
+auto region_t<Policy>::deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
-    return detail::core_deallocate(core_state_of(storage_), p, bytes, alignment);
+    return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
 }
 
 template <class Policy>
@@ -96,9 +132,13 @@ auto region_t<Policy>::do_allocate(std::size_t bytes, std::size_t alignment) -> 
 }
 
 template <class Policy>
-auto region_t<Policy>::do_deallocate(void* p, std::size_t bytes, std::size_t alignment) -> void
+auto region_t<Policy>::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) -> void
 {
-    (void)deallocate(p, bytes, alignment);
+    const auto result = deallocate(ptr, bytes, alignment);
+    if (!result)
+    {
+        std::abort();
+    }
 }
 
 template <class Policy>

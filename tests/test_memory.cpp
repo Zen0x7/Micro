@@ -19,6 +19,7 @@
 #include <micro/memory/types.hpp>
 #include <new>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -41,6 +42,18 @@ auto small_config() noexcept -> memory_config_t
     cfg.thread_cache_cap = 4;
     cfg.max_rss_bytes = 4 << 20;
     return cfg;
+}
+
+auto region_name_view(const memory_stats_t& stats) noexcept -> std::string_view
+{
+    const auto& name = stats.region_name;
+    const auto end = std::find(name.begin(), name.end(), '\0');
+    return {name.data(), static_cast<std::size_t>(end - name.begin())};
+}
+
+auto expect_region_name(const memory_stats_t& stats, std::string_view expected) -> void
+{
+    EXPECT_EQ(region_name_view(stats), expected);
 }
 
 template <class Policy> auto expect_reconciled(const process_memory_t<Policy>& root) -> void
@@ -131,6 +144,7 @@ std::size_t g_handler_calls = 0;
 std::size_t g_handler_releases = 0;
 std::size_t g_handler_want = 0;
 std::size_t g_handler_budget_left = 0;
+bool g_handler_supply_enabled = false;
 
 auto reset_handler_probe() noexcept -> void
 {
@@ -173,6 +187,10 @@ auto supplying_handler(std::size_t want, std::size_t alignment,
     ++g_handler_calls;
     g_handler_want = want;
     g_handler_budget_left = budget_left;
+    if (!g_handler_supply_enabled)
+    {
+        return std::unexpected(memory_error_t::exhausted);
+    }
     void* p = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
                   ? ::operator new(want, std::align_val_t{alignment}, std::nothrow)
                   : ::operator new(want, std::nothrow);
@@ -453,7 +471,7 @@ TEST(CompileTimeInvariants, MovePreservesBindingAndAssignmentIsDeleted)
     auto& base_mem = static_cast<std::pmr::memory_resource&>(moved_mem);
     void* p = base_mem.allocate(64, alignof(std::max_align_t));
     EXPECT_GE(net.stats().bytes_in_use, 64u);
-    EXPECT_STREQ(moved_mem.stats().region_name, "network");
+    expect_region_name(moved_mem.stats(), "network");
     base_mem.deallocate(p, 64, alignof(std::max_align_t));
 
     auto scope = moved_mem.scope(budget_t{4096});
@@ -462,7 +480,7 @@ TEST(CompileTimeInvariants, MovePreservesBindingAndAssignmentIsDeleted)
     ASSERT_TRUE(r.has_value());
     auto d = try_dealloc(moved_scope, *r, 64, 8);
     EXPECT_TRUE(d.has_value());
-    EXPECT_STREQ(net.stats().region_name, "network");
+    expect_region_name(net.stats(), "network");
     expect_reconciled(root);
 }
 
@@ -602,12 +620,15 @@ TEST(LifetimeInvariants, NestedScopeDepthTracksHierarchy)
 
     {
         auto outer = mem.scope(budget_t{64 << 10});
-        EXPECT_EQ(root.stats().scope_depth, 1u);
+        EXPECT_EQ(outer.stats().scope_depth, 1u);
+        EXPECT_EQ(root.stats().scope_depth, 0u);
         {
             scoped_memory_t<single_thread_t> inner(outer);
-            EXPECT_EQ(root.stats().scope_depth, 2u);
+            EXPECT_EQ(inner.stats().scope_depth, 2u);
+            EXPECT_EQ(root.stats().scope_depth, 0u);
         }
-        EXPECT_EQ(root.stats().scope_depth, 1u);
+        EXPECT_EQ(outer.stats().scope_depth, 1u);
+        EXPECT_EQ(root.stats().scope_depth, 0u);
     }
     EXPECT_EQ(root.stats().scope_depth, 0u);
     expect_reconciled(root);
@@ -634,18 +655,18 @@ TEST(LifetimeInvariants, DebugDetectsChildOutlivingParent)
 
 TEST(MemoryOriginInvariants, NoImplicitFallbackOnExhaustion)
 {
-    // M2
+    // M2: root metadata is part of total_resident, so the ceiling must cover it.
     memory_config_t cfg = small_config();
-    cfg.max_rss_bytes = 64 << 10;
+    cfg.max_rss_bytes = 256 << 10;
     cfg.on_exhausted = &default_exhaustion_handler;
     process_memory_t<thread_safe_t> root(cfg);
     auto& net = root.region("network", budget_t{1 << 20});
     auto mem = net.thread<single_thread_t>();
     auto scope = mem.scope(budget_t{1 << 20});
 
-    expect_error(root.allocate(256 << 10, 8), memory_error_t::exhausted);
-    expect_error(net.allocate(256 << 10, 8), memory_error_t::exhausted);
-    expect_error(try_alloc(scope, 256 << 10, 8), memory_error_t::exhausted);
+    expect_error(root.allocate(512 << 10, 8), memory_error_t::exhausted);
+    expect_error(net.allocate(512 << 10, 8), memory_error_t::exhausted);
+    expect_error(try_alloc(scope, 512 << 10, 8), memory_error_t::exhausted);
 
     EXPECT_EQ(root.stats().heap_bytes, 0u);
     EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
@@ -1143,8 +1164,8 @@ TEST(RegionAndSecretInvariants, RegionBudgetsAreIndependent)
 
     auto orm_alloc = orm.allocate(32 << 10, 16);
     ASSERT_TRUE(orm_alloc.has_value());
-    EXPECT_EQ(std::strcmp(net.stats().region_name, "network"), 0);
-    EXPECT_EQ(std::strcmp(orm.stats().region_name, "orm"), 0);
+    expect_region_name(net.stats(), "network");
+    expect_region_name(orm.stats(), "orm");
     EXPECT_EQ(net.budget().bytes, 64 << 10);
     EXPECT_EQ(orm.budget().bytes, 1 << 20);
 
@@ -1162,8 +1183,8 @@ TEST(RegionAndSecretInvariants, ThreadMemoryAttributedToExactlyOneRegion)
     auto net_mem = net.thread<single_thread_t>();
     auto orm_mem = orm.thread<single_thread_t>();
 
-    EXPECT_STREQ(net_mem.stats().region_name, "network");
-    EXPECT_STREQ(orm_mem.stats().region_name, "orm");
+    expect_region_name(net_mem.stats(), "network");
+    expect_region_name(orm_mem.stats(), "orm");
 
     auto& net_base = static_cast<std::pmr::memory_resource&>(net_mem);
     void* p = net_base.allocate(128, 16);
@@ -1254,29 +1275,68 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
 {
     // X1b: explicit heap fallback through failure_handler_t, tracked as heap_bytes.
     reset_handler_probe();
+    g_handler_supply_enabled = false;
     memory_config_t cfg = small_config();
-    cfg.max_rss_bytes = 256 << 10;
+    cfg.max_rss_bytes = 512 << 10;
     cfg.on_exhausted = &supplying_handler;
     process_memory_t<thread_safe_t> root(cfg);
-    auto& net = root.region("network", budget_t{1 << 20});
+    auto& net = root.region("network", budget_t{0});
 
-    auto first = net.allocate(192 << 10, 16);
-    ASSERT_TRUE(first.has_value());
-    expect_aligned(*first, 16);
+    constexpr std::size_t kHandlerBytes = 128 << 10;
+    constexpr std::size_t kHandlerAlignment = 8192; // mmap needs one extra alignment page.
+    std::vector<void*> fill;
+    auto accounted_headroom = [&]() noexcept -> std::size_t
+    {
+        g_handler_supply_enabled = false;
+        reset_handler_probe();
+        (void)net.allocate(1 << 20, 4096); // cannot fit in mmap; handler reports exact headroom
+        return g_handler_budget_left;
+    };
+
+    // Fill with exact one-page dedicated mmaps until accounted headroom is in
+    // [kHandlerBytes, kHandlerBytes + 4 KiB): too small for mmap, enough for the handler.
+    while (accounted_headroom() >= kHandlerBytes + 4096)
+    {
+        auto f = net.allocate(1, 4096);
+        ASSERT_TRUE(f.has_value());
+        fill.push_back(*f);
+    }
+    while (accounted_headroom() < kHandlerBytes && !fill.empty())
+    {
+        void* back = fill.back();
+        fill.pop_back();
+        EXPECT_TRUE(net.deallocate(back, 1, 4096).has_value());
+    }
+    ASSERT_GE(accounted_headroom(), kHandlerBytes);
+    ASSERT_LT(accounted_headroom(), kHandlerBytes + 4096);
+
+    g_handler_supply_enabled = true;
     reset_handler_probe();
-
-    const auto r = net.allocate(128 << 10, 64);
-    ASSERT_TRUE(r.has_value()) << "handler-supplied segment was not returned";
-    expect_aligned(*r, 64);
+    const auto r = net.allocate(kHandlerBytes, kHandlerAlignment);
+    ASSERT_TRUE(r.has_value()) << "handler-supplied segment was not returned; err="
+                               << static_cast<int>(r.error()) << " calls=" << g_handler_calls
+                               << " headroom=" << g_handler_budget_left;
+    expect_aligned(*r, kHandlerAlignment);
     EXPECT_GE(g_handler_calls, 1u);
-    EXPECT_GE(root.stats().heap_bytes, 128 << 10);
+    EXPECT_GE(root.stats().heap_bytes, kHandlerBytes);
     EXPECT_EQ(root.stats().total_resident, root.stats().bytes_mmap + root.stats().heap_bytes);
+    EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
     expect_reconciled(root);
 
-    EXPECT_TRUE(net.deallocate(*r, 128 << 10, 64).has_value());
+    EXPECT_TRUE(net.deallocate(*r, kHandlerBytes, kHandlerAlignment).has_value());
     EXPECT_EQ(g_handler_releases, 1u);
     EXPECT_EQ(root.stats().heap_bytes, 0u);
-    EXPECT_TRUE(net.deallocate(*first, 192 << 10, 16).has_value());
+
+    // A second handler segment that cannot fit under the ceiling is rejected with exhausted.
+    g_handler_supply_enabled = true;
+    expect_error(net.allocate(768 << 10, 64), memory_error_t::exhausted);
+    EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    expect_reconciled(root);
+
+    for (void* p : fill)
+    {
+        EXPECT_TRUE(net.deallocate(p, 1, 4096).has_value());
+    }
     expect_reconciled(root);
 }
 
@@ -1425,7 +1485,7 @@ TEST(ModelCheckedInvariants, DeterministicRelativeOffsetsAndStats)
     {
         EXPECT_EQ(first.stats.*field, second.stats.*field);
     }
-    EXPECT_STREQ(first.stats.region_name, second.stats.region_name);
+    EXPECT_EQ(region_name_view(first.stats), region_name_view(second.stats));
     EXPECT_EQ(first.stats.scope_depth, second.stats.scope_depth);
 }
 

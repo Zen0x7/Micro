@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#include <atomic>
+#include "core.hpp"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <micro/memory/detail/side_table.hpp>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -13,452 +16,729 @@ namespace micro::memory::detail::side_table
 namespace
 {
 
-class spin_lock_t
+inline constexpr std::size_t kInitialHashCapacity = 32;
+inline constexpr std::size_t kInitialCanaryCapacity = 64;
+inline constexpr std::size_t kInitialAllocCapacity = 128;
+inline constexpr std::size_t kInitialRangeCapacity = 16;
+inline constexpr std::size_t kTwo = 2;
+
+class side_guard_t
 {
   public:
-    auto lock() noexcept -> void
+    explicit side_guard_t(const core_handle_t& handle) noexcept
     {
-        while (flag_.test_and_set(std::memory_order_acquire))
+        core_state_t& state = *handle.root;
+        if (state.sync_kind == sync_kind_t::lock_free)
         {
-            while (flag_.test(std::memory_order_relaxed))
-            {
-            }
+            spin_.emplace(state);
+        }
+        else if (state.sync_kind == sync_kind_t::thread_safe)
+        {
+            mutex_ = &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))
+                          ->mutex;
+            mutex_->lock();
         }
     }
 
-    auto unlock() noexcept -> void
+    side_guard_t(const side_guard_t&) = delete;
+    auto operator=(const side_guard_t&) -> side_guard_t& = delete;
+    side_guard_t(side_guard_t&&) = delete;
+    auto operator=(side_guard_t&&) -> side_guard_t& = delete;
+
+    ~side_guard_t()
     {
-        flag_.clear(std::memory_order_release);
+        if (mutex_ != nullptr)
+        {
+            mutex_->unlock();
+        }
     }
 
   private:
-    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::optional<spin_guard_t> spin_;
+    std::recursive_mutex* mutex_ = nullptr;
 };
 
-struct guard_t
+[[nodiscard]] auto needs_growth(std::size_t used, std::size_t capacity) noexcept -> bool
 {
-    explicit guard_t(spin_lock_t& lock) noexcept : lock_(&lock)
-    {
-        lock_->lock();
-    }
-
-    guard_t(const guard_t&) = delete;
-    auto operator=(const guard_t&) -> guard_t& = delete;
-
-    ~guard_t()
-    {
-        lock_->unlock();
-    }
-
-    spin_lock_t* lock_;
-};
-
-inline constexpr std::size_t kAllocCapacity = 65536;
-inline constexpr std::size_t kAllocMask = kAllocCapacity - 1;
-inline constexpr std::size_t kCanaryCapacity = 65536;
-inline constexpr std::size_t kCanaryMask = kCanaryCapacity - 1;
-inline constexpr std::size_t kResourceCapacity = 4096;
-inline constexpr std::size_t kRangeCapacity = 4096;
-inline constexpr std::size_t kHandlerCapacity = 4096;
-
-struct alloc_entry_t
-{
-    const void* id = nullptr;
-    void* ptr = nullptr;
-    std::size_t bytes = 0;
-    std::size_t alignment = 0;
-    std::size_t epoch = 0;
-    std::size_t canary = 0;
-    bool secret = false;
-};
-
-struct canary_entry_t
-{
-    const void* ptr = nullptr;
-    std::size_t bytes = 0;
-    std::size_t canary = 0;
-};
-
-struct resource_entry_t
-{
-    const void* id = nullptr;
-    std::size_t thread_token = 0;
-    std::thread::id owner_tid{};
-    bool active = false;
-};
-
-struct range_entry_t
-{
-    const void* begin = nullptr;
-    const void* end = nullptr;
-};
-
-struct handler_entry_t
-{
-    void* ptr = nullptr;
-    std::size_t bytes = 0;
-    void (*release)(segment_t&) noexcept = nullptr;
-};
-
-alloc_entry_t g_allocs[kAllocCapacity];
-canary_entry_t g_canaries[kCanaryCapacity];
-resource_entry_t g_resources[kResourceCapacity];
-range_entry_t g_ranges[kRangeCapacity];
-handler_entry_t g_handlers[kHandlerCapacity];
-std::size_t g_range_count = 0;
-
-spin_lock_t g_alloc_lock;
-spin_lock_t g_canary_lock;
-spin_lock_t g_resource_lock;
-spin_lock_t g_range_lock;
-spin_lock_t g_handler_lock;
-std::atomic<std::size_t> g_epoch{0};
-
-auto hash_ptr(const void* p) noexcept -> std::size_t
-{
-    auto x = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p));
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return static_cast<std::size_t>(x);
+    return capacity == 0 || (used + 1) * kPercent > capacity * kLoadPercent;
 }
 
-auto probe_alloc(const void* ptr) noexcept -> std::size_t
+[[nodiscard]] auto find_id_slot(const mmap_array_t<id_entry_t>& table,
+                                const void* owner_id) noexcept -> std::size_t
 {
-    const std::size_t start = hash_ptr(ptr) & kAllocMask;
-    for (std::size_t step = 0; step < kAllocCapacity; ++step)
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(owner_id)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
     {
-        const std::size_t idx = (start + step) & kAllocMask;
-        if (g_allocs[idx].id == nullptr || g_allocs[idx].ptr == ptr)
+        const auto& entry = checked_at(table, slot);
+        if (!entry.active && !entry.tombstone)
         {
-            return idx;
+            return kNoIndex;
         }
+        if (entry.active && entry.id == owner_id)
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
     }
-    return kAllocCapacity;
+    return kNoIndex;
 }
 
-auto erase_alloc(std::size_t hole) noexcept -> void
+auto insert_id_entry(mmap_array_t<id_entry_t>& table, const id_entry_t& entry) noexcept -> void
 {
-    std::size_t i = hole;
-    for (;;)
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(entry.id)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
     {
-        g_allocs[i] = alloc_entry_t{};
-        std::size_t j = i;
-        for (;;)
+        auto& candidate = checked_at(table, slot);
+        if (!candidate.active && !candidate.tombstone)
         {
-            j = (j + 1) & kAllocMask;
-            if (g_allocs[j].id == nullptr)
-            {
-                return;
-            }
-            const std::size_t home = hash_ptr(g_allocs[j].ptr) & kAllocMask;
-            const std::size_t to_j = (j - i) & kAllocMask;
-            const std::size_t from_home = (j - home) & kAllocMask;
-            if (from_home >= to_j)
-            {
-                g_allocs[i] = g_allocs[j];
-                i = j;
-                break;
-            }
+            candidate = entry;
+            ++table.used;
+            return;
         }
+        slot = (slot + 1) & mask;
     }
 }
 
-auto probe_canary(const void* ptr) noexcept -> std::size_t
+auto rehash_ids(core_state_t& state) noexcept -> bool
 {
-    const std::size_t start = hash_ptr(ptr) & kCanaryMask;
-    for (std::size_t step = 0; step < kCanaryCapacity; ++step)
-    {
-        const std::size_t idx = (start + step) & kCanaryMask;
-        if (g_canaries[idx].ptr == nullptr || g_canaries[idx].ptr == ptr)
-        {
-            return idx;
-        }
-    }
-    return kCanaryCapacity;
+    const std::size_t grown = state.id_map.capacity == 0 ? kInitialHashCapacity
+                                                         : state.id_map.capacity * 2;
+    return grow_hash(state, state.id_map, grown, insert_id_entry);
 }
 
-auto find_resource(const void* id) noexcept -> std::size_t
+[[nodiscard]] auto find_alloc_slot(const mmap_array_t<alloc_entry_t>& table,
+                                   const void* ptr) noexcept -> std::size_t
 {
-    for (std::size_t i = 0; i < kResourceCapacity; ++i)
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
     {
-        if (g_resources[i].active && g_resources[i].id == id)
+        const auto& entry = checked_at(table, slot);
+        if (!entry.active && !entry.tombstone)
         {
-            return i;
+            return kNoIndex;
         }
+        if (entry.active && entry.ptr == ptr)
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
     }
-    return kResourceCapacity;
+    return kNoIndex;
 }
 
-auto find_handler(void* ptr) noexcept -> std::size_t
+auto insert_alloc_entry(mmap_array_t<alloc_entry_t>& table, const alloc_entry_t& entry) noexcept
+    -> void
 {
-    for (std::size_t i = 0; i < kHandlerCapacity; ++i)
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(entry.ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
     {
-        if (g_handlers[i].ptr == ptr)
+        auto& candidate = checked_at(table, slot);
+        if (!candidate.active && !candidate.tombstone)
         {
-            return i;
+            candidate = entry;
+            ++table.used;
+            return;
         }
+        slot = (slot + 1) & mask;
     }
-    return kHandlerCapacity;
+}
+
+auto rehash_allocs(core_state_t& state) noexcept -> bool
+{
+    const std::size_t grown = state.debug_allocs.capacity == 0 ? kInitialAllocCapacity
+                                                               : state.debug_allocs.capacity * 2;
+    return grow_hash(state, state.debug_allocs, grown, insert_alloc_entry);
+}
+
+[[nodiscard]] auto find_canary_slot(const mmap_array_t<canary_entry_t>& table,
+                                    const void* ptr) noexcept -> std::size_t
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        const auto& entry = checked_at(table, slot);
+        if (!entry.active && !entry.tombstone)
+        {
+            return kNoIndex;
+        }
+        if (entry.active && entry.ptr == ptr)
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return kNoIndex;
+}
+
+auto insert_canary_entry(mmap_array_t<canary_entry_t>& table,
+                         const canary_entry_t& entry) noexcept -> void
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(entry.ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        auto& candidate = checked_at(table, slot);
+        if (!candidate.active && !candidate.tombstone)
+        {
+            candidate = entry;
+            ++table.used;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+auto rehash_canaries(core_state_t& state) noexcept -> bool
+{
+    const std::size_t grown = state.debug_canaries.capacity == 0
+                                  ? kInitialCanaryCapacity
+                                  : state.debug_canaries.capacity * 2;
+    return grow_hash(state, state.debug_canaries, grown, insert_canary_entry);
+}
+
+[[nodiscard]] auto range_key(const core_state_t& state, std::uintptr_t addr) noexcept -> std::size_t
+{
+    return static_cast<std::size_t>(addr / state.page_size);
+}
+
+[[nodiscard]] auto find_range_slot(const core_state_t& state,
+                                   std::size_t page_key) noexcept -> std::size_t
+{
+    const std::size_t mask = state.ranges.capacity - 1;
+    std::size_t slot = hash_word(static_cast<std::uintptr_t>(page_key)) & mask;
+    for (std::size_t step = 0; step < state.ranges.capacity; ++step)
+    {
+        const auto& entry = checked_at(state.ranges, slot);
+        if (!entry.active && !entry.tombstone)
+        {
+            return kNoIndex;
+        }
+        if (entry.active && entry.page_key == page_key)
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return kNoIndex;
+}
+
+auto insert_range_entry(mmap_array_t<secret_range_t>& table,
+                        const secret_range_t& entry) noexcept -> void
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(static_cast<std::uintptr_t>(entry.page_key)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        auto& candidate = checked_at(table, slot);
+        if (!candidate.active && !candidate.tombstone)
+        {
+            candidate = entry;
+            ++table.used;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+auto rehash_ranges(core_state_t& state) noexcept -> bool
+{
+    const std::size_t grown = state.ranges.capacity == 0 ? kInitialRangeCapacity
+                                                         : state.ranges.capacity * kTwo;
+    return grow_hash(state, state.ranges, grown, insert_range_entry);
+}
+
+[[nodiscard]] auto find_handler_slot(const mmap_array_t<handler_rec_t>& table,
+                                     const void* ptr) noexcept -> std::size_t
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        const auto& entry = checked_at(table, slot);
+        if (!entry.active && !entry.tombstone)
+        {
+            return kNoIndex;
+        }
+        if (entry.active && entry.ptr == ptr)
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return kNoIndex;
+}
+
+auto insert_handler_entry(mmap_array_t<handler_rec_t>& table,
+                          const handler_rec_t& entry) noexcept -> void
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = hash_word(ptr_addr(entry.ptr)) & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        auto& candidate = checked_at(table, slot);
+        if (!candidate.active && !candidate.tombstone)
+        {
+            candidate = entry;
+            ++table.used;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+auto rehash_handlers(core_state_t& state) noexcept -> bool
+{
+    const std::size_t grown = state.side_handlers.capacity == 0 ? kInitialHashCapacity
+                                                           : state.side_handlers.capacity * 2;
+    return grow_hash(state, state.side_handlers, grown, insert_handler_entry);
 }
 
 } // namespace
 
-auto register_resource(const void* id, std::size_t thread_token) noexcept -> void
+auto register_resource(core_handle_t& handle, const void* owner_id, std::size_t thread_token) noexcept
+    -> void
 {
-    if (id == nullptr)
+    if (owner_id == nullptr)
     {
         return;
     }
-    guard_t guard(g_resource_lock);
-    const std::size_t existing = find_resource(id);
-    const std::size_t idx = existing < kResourceCapacity ? existing : find_resource(nullptr);
-    if (idx == kResourceCapacity)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    if (needs_growth(state.id_map.used, state.id_map.capacity))
     {
-        return;
+        (void)rehash_ids(state);
     }
-    g_resources[idx].id = id;
-    g_resources[idx].thread_token = thread_token;
-    g_resources[idx].owner_tid = std::this_thread::get_id();
-    g_resources[idx].active = true;
+    const std::size_t existing = find_id_slot(state.id_map, owner_id);
+    std::size_t slot = existing;
+    if (slot == kNoIndex)
+    {
+        const std::size_t mask = state.id_map.capacity - 1;
+        slot = hash_word(ptr_addr(owner_id)) & mask;
+        for (std::size_t step = 0; step < state.id_map.capacity; ++step)
+        {
+            auto& candidate = checked_at(state.id_map, slot);
+            if (!candidate.active && !candidate.tombstone)
+            {
+                ++state.id_map.used;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if (slot >= state.id_map.capacity)
+        {
+            return;
+        }
+    }
+    auto& entry = checked_at(state.id_map, slot);
+    entry = id_entry_t{.id = owner_id, .owner_index = handle.owner_index, .active = true};
+    (void)thread_token;
+    if (handle.owner_index < state.owners.capacity)
+    {
+        auto& owner = checked_at(state.owners, handle.owner_index);
+        if (owner.active)
+        {
+            owner.owner_tid = std::this_thread::get_id();
+        }
+    }
 }
 
-auto unregister_resource(const void* id) noexcept -> void
+auto unregister_resource(core_handle_t& handle, const void* owner_id) noexcept -> void
 {
-    if (id == nullptr)
+    if (owner_id == nullptr)
     {
         return;
     }
-    guard_t guard(g_resource_lock);
-    const std::size_t idx = find_resource(id);
-    if (idx < kResourceCapacity)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    const std::size_t slot = find_id_slot(state.id_map, owner_id);
+    if (slot < state.id_map.capacity)
     {
-        g_resources[idx] = resource_entry_t{};
+        auto& entry = checked_at(state.id_map, slot);
+        entry = id_entry_t{};
+        entry.tombstone = true;
     }
 }
 
-auto next_epoch() noexcept -> std::size_t
+auto next_epoch(core_handle_t& handle) noexcept -> std::size_t
 {
-    return g_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    state.epoch_counter += 1;
+    return state.epoch_counter;
 }
 
-auto register_allocation(const void* id, void* ptr, std::size_t bytes, std::size_t alignment,
-                         bool secret, std::size_t epoch, std::size_t canary) noexcept -> void
+// NOLINTBEGIN(bugprone-easily-swappable-parameters) - fixed side-table signature
+auto register_allocation(core_handle_t& handle, const void* owner_id, void* ptr, std::size_t bytes,
+                         std::size_t alignment, bool secret, std::size_t epoch,
+                         std::size_t canary) noexcept -> void
 {
-    if (id == nullptr || ptr == nullptr)
+#if defined(MICRO_MEMORY_DEBUG)
+    if (owner_id == nullptr || ptr == nullptr)
     {
         return;
     }
-#if !defined(MICRO_MEMORY_DEBUG)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    if (needs_growth(state.debug_allocs.used, state.debug_allocs.capacity))
+    {
+        (void)rehash_allocs(state);
+    }
+    const std::size_t slot = find_alloc_slot(state.debug_allocs, ptr);
+    if (slot == kNoIndex)
+    {
+        const std::size_t mask = state.debug_allocs.capacity - 1;
+        std::size_t cursor = hash_word(ptr_addr(ptr)) & mask;
+        for (std::size_t step = 0; step < state.debug_allocs.capacity; ++step)
+        {
+            auto& candidate = checked_at(state.debug_allocs, cursor);
+            if (!candidate.active && !candidate.tombstone)
+            {
+                checked_at(state.debug_allocs, cursor) =
+                    alloc_entry_t{.id = owner_id,
+                                  .ptr = ptr,
+                                  .bytes = bytes,
+                                  .alignment = alignment,
+                                  .epoch = epoch,
+                                  .canary = canary,
+                                  .secret = secret,
+                                  .active = true};
+                ++state.debug_allocs.used;
+                return;
+            }
+            cursor = (cursor + 1) & mask;
+        }
+        return;
+    }
+    checked_at(state.debug_allocs, slot) = alloc_entry_t{.id = owner_id,
+                                                         .ptr = ptr,
+                                                         .bytes = bytes,
+                                                         .alignment = alignment,
+                                                         .epoch = epoch,
+                                                         .canary = canary,
+                                                         .secret = secret,
+                                                         .active = true};
+#else
+    (void)handle;
+    (void)owner_id;
+    (void)ptr;
     (void)bytes;
     (void)alignment;
     (void)secret;
     (void)epoch;
     (void)canary;
 #endif
-    guard_t guard(g_alloc_lock);
-    const std::size_t idx = probe_alloc(ptr);
-    if (idx == kAllocCapacity)
+}
+
+auto unregister_allocation(core_handle_t& handle, const void* owner_id, void* ptr) noexcept -> void
+{
+#if defined(MICRO_MEMORY_DEBUG)
+    if (owner_id == nullptr || ptr == nullptr)
     {
         return;
     }
-#if defined(MICRO_MEMORY_DEBUG)
-    g_allocs[idx] = alloc_entry_t{id, ptr, bytes, alignment, epoch, canary, secret};
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    const std::size_t slot = find_alloc_slot(state.debug_allocs, ptr);
+    if (slot < state.debug_allocs.capacity && checked_at(state.debug_allocs, slot).id == owner_id)
+    {
+        checked_at(state.debug_allocs, slot) = alloc_entry_t{};
+        checked_at(state.debug_allocs, slot).tombstone = true;
+    }
 #else
-    g_allocs[idx] = alloc_entry_t{id, ptr, 0, 0, 0, 0, false};
+    (void)handle;
+    (void)owner_id;
+    (void)ptr;
 #endif
 }
 
-auto unregister_allocation(const void* id, void* ptr) noexcept -> void
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) - fixed side-table signature
+auto query_allocation(const core_handle_t& handle, const void* owner_id,
+                      const void* ptr) noexcept -> std::optional<allocation_info_t>
 {
-    if (id == nullptr || ptr == nullptr)
-    {
-        return;
-    }
-    guard_t guard(g_alloc_lock);
-    const std::size_t idx = probe_alloc(ptr);
-    if (idx < kAllocCapacity && g_allocs[idx].id == id)
-    {
-        erase_alloc(idx);
-    }
-}
-
-auto query_allocation(const void* id, const void* ptr) noexcept -> std::optional<allocation_info_t>
-{
-    if (id == nullptr || ptr == nullptr)
+#if defined(MICRO_MEMORY_DEBUG)
+    if (owner_id == nullptr || ptr == nullptr)
     {
         return std::nullopt;
     }
-    guard_t guard(g_alloc_lock);
-    const std::size_t idx = probe_alloc(ptr);
-    if (idx < kAllocCapacity && g_allocs[idx].id == id)
+    side_guard_t guard(handle);
+    const core_state_t& state = *handle.root;
+    const std::size_t slot = find_alloc_slot(state.debug_allocs, ptr);
+    if (slot < state.debug_allocs.capacity && checked_at(state.debug_allocs, slot).id == owner_id)
     {
-        return allocation_info_t{g_allocs[idx].epoch, g_allocs[idx].canary, g_allocs[idx].secret};
+        const auto& entry = checked_at(state.debug_allocs, slot);
+        return allocation_info_t{.epoch = entry.epoch,
+                                 .canary = entry.canary,
+                                 .secret = entry.secret};
     }
     return std::nullopt;
+#else
+    (void)handle;
+    (void)owner_id;
+    (void)ptr;
+    return std::nullopt;
+#endif
 }
 
-auto register_canary(void* ptr, std::size_t bytes, std::size_t canary) noexcept -> void
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) - fixed side-table signature
+auto register_canary(core_handle_t& handle, void* ptr, std::size_t bytes,
+                     std::size_t canary) noexcept -> void
 {
+#if defined(MICRO_MEMORY_DEBUG)
     if (ptr == nullptr)
     {
         return;
     }
-    guard_t guard(g_canary_lock);
-    const std::size_t idx = probe_canary(ptr);
-    if (idx < kCanaryCapacity)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    if (needs_growth(state.debug_canaries.used, state.debug_canaries.capacity))
     {
-        g_canaries[idx] = canary_entry_t{ptr, bytes, canary};
+        (void)rehash_canaries(state);
     }
+    const std::size_t slot = find_canary_slot(state.debug_canaries, ptr);
+    if (slot == kNoIndex)
+    {
+        const std::size_t mask = state.debug_canaries.capacity - 1;
+        std::size_t cursor = hash_word(ptr_addr(ptr)) & mask;
+        for (std::size_t step = 0; step < state.debug_canaries.capacity; ++step)
+        {
+            auto& candidate = checked_at(state.debug_canaries, cursor);
+            if (!candidate.active && !candidate.tombstone)
+            {
+                checked_at(state.debug_canaries, cursor) =
+                    canary_entry_t{.ptr = ptr, .bytes = bytes, .canary = canary, .active = true};
+                ++state.debug_canaries.used;
+                return;
+            }
+            cursor = (cursor + 1) & mask;
+        }
+        return;
+    }
+    checked_at(state.debug_canaries, slot) =
+        canary_entry_t{.ptr = ptr, .bytes = bytes, .canary = canary, .active = true};
+#else
+    (void)handle;
+    (void)ptr;
+    (void)bytes;
+    (void)canary;
+#endif
 }
 
-auto check_canary(const void* ptr, std::size_t canary) noexcept -> bool
+auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t canary) noexcept
+    -> bool
 {
+#if defined(MICRO_MEMORY_DEBUG)
     if (ptr == nullptr)
     {
         return false;
     }
-    guard_t guard(g_canary_lock);
-    const std::size_t idx = probe_canary(ptr);
-    if (idx == kCanaryCapacity || g_canaries[idx].ptr != ptr)
+    side_guard_t guard(handle);
+    const core_state_t& state = *handle.root;
+    const std::size_t slot = find_canary_slot(state.debug_canaries, ptr);
+    if (slot >= state.debug_canaries.capacity)
     {
         return false;
     }
-    const canary_entry_t entry = g_canaries[idx];
+    const canary_entry_t entry = checked_at(state.debug_canaries, slot);
     if (entry.canary != canary)
     {
         return false;
     }
-#if defined(MICRO_MEMORY_DEBUG)
     constexpr std::size_t kWord = sizeof(std::size_t);
-    const std::size_t n = entry.bytes < kWord ? entry.bytes : kWord;
-    if (n == 0)
+    const std::size_t width = entry.bytes < kWord ? entry.bytes : kWord;
+    if (width == 0)
     {
         return true;
     }
-    const auto expected = static_cast<unsigned char>(entry.canary & 0xFFu);
-    const volatile auto* tail = static_cast<const volatile unsigned char*>(ptr) + (entry.bytes - n);
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        if (tail[i] != expected)
-        {
-            return false;
-        }
-    }
-#endif
+    const auto expected = static_cast<unsigned char>(entry.canary & kCanaryMaskByte);
+    const auto bytes = std::span<const unsigned char>(
+        static_cast<const unsigned char*>(ptr), entry.bytes);
+    return std::ranges::all_of(bytes.subspan(entry.bytes - width),
+                               [expected](auto value) { return value == expected; });
+#else
+    (void)handle;
+    (void)ptr;
+    (void)canary;
     return true;
+#endif
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
-auto check_thread_token(const void* id) noexcept -> bool
+auto check_thread_token(const core_handle_t& handle, const void* owner_id) noexcept -> bool
 {
 #if defined(MICRO_MEMORY_DEBUG)
-    if (id == nullptr)
+    if (owner_id == nullptr)
     {
         return false;
     }
-    guard_t guard(g_resource_lock);
-    const std::size_t idx = find_resource(id);
-    if (idx == kResourceCapacity)
+    side_guard_t guard(handle);
+    const core_state_t& state = *handle.root;
+    const std::size_t slot = find_id_slot(state.id_map, owner_id);
+    if (slot >= state.id_map.capacity)
     {
         return true;
     }
-    (void)g_resources[idx].thread_token;
-    return g_resources[idx].owner_tid == std::this_thread::get_id();
+    const auto& entry = checked_at(state.id_map, slot);
+    if (entry.owner_index >= state.owners.capacity)
+    {
+        return true;
+    }
+    return checked_at(state.owners, entry.owner_index).owner_tid == std::this_thread::get_id();
 #else
-    (void)id;
+    (void)handle;
+    (void)owner_id;
     return true;
 #endif
 }
 
-auto register_secret_range(const void* begin, const void* end) noexcept -> void
+auto register_secret_range(core_handle_t& handle, const void* begin,
+                           const void* end) noexcept -> void
 {
-    if (begin == nullptr || end == nullptr || begin >= end)
+    if (begin == nullptr || end == nullptr || ptr_addr(begin) >= ptr_addr(end))
     {
         return;
     }
-    guard_t guard(g_range_lock);
-    for (std::size_t i = 0; i < g_range_count; ++i)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    const std::size_t first_key = range_key(state, ptr_addr(begin));
+    const std::size_t last_key = range_key(state, ptr_addr(end) - 1);
+    const std::size_t page_count = last_key - first_key + 1;
+    while (needs_growth(state.ranges.used + page_count, state.ranges.capacity))
     {
-        if (g_ranges[i].begin == begin && g_ranges[i].end == end)
+        if (!rehash_ranges(state))
         {
             return;
         }
     }
-    if (g_range_count < kRangeCapacity)
+    for (std::size_t page_key = first_key; page_key <= last_key; ++page_key)
     {
-        g_ranges[g_range_count++] = range_entry_t{begin, end};
-    }
-}
-
-auto unregister_secret_range(const void* begin, const void* end) noexcept -> void
-{
-    if (begin == nullptr || end == nullptr)
-    {
-        return;
-    }
-    guard_t guard(g_range_lock);
-    for (std::size_t i = 0; i < g_range_count; ++i)
-    {
-        if (g_ranges[i].begin == begin && g_ranges[i].end == end)
+        const std::size_t existing = find_range_slot(state, page_key);
+        if (existing < state.ranges.capacity)
         {
-            g_ranges[i] = g_ranges[--g_range_count];
-            return;
+            auto& entry = checked_at(state.ranges, existing);
+            entry.begin = ptr_addr(begin);
+            entry.end = ptr_addr(end);
+            entry.page_key = page_key;
+            entry.active = true;
+            entry.tombstone = false;
+            continue;
+        }
+        const std::size_t mask = state.ranges.capacity - 1;
+        std::size_t cursor = hash_word(static_cast<std::uintptr_t>(page_key)) & mask;
+        for (std::size_t step = 0; step < state.ranges.capacity; ++step)
+        {
+            auto& candidate = checked_at(state.ranges, cursor);
+            if (!candidate.active && !candidate.tombstone)
+            {
+                candidate = secret_range_t{.begin = ptr_addr(begin),
+                                           .end = ptr_addr(end),
+                                           .page_key = page_key,
+                                           .active = true};
+                ++state.ranges.used;
+                break;
+            }
+            cursor = (cursor + 1) & mask;
         }
     }
 }
 
-auto is_secret_range(const void* ptr) noexcept -> bool
+auto unregister_secret_range(core_handle_t& handle, const void* begin,
+                             const void* end) noexcept -> void
 {
-    if (ptr == nullptr)
+    if (begin == nullptr || end == nullptr || ptr_addr(begin) >= ptr_addr(end))
+    {
+        return;
+    }
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    const std::size_t first_key = range_key(state, ptr_addr(begin));
+    const std::size_t last_key = range_key(state, ptr_addr(end) - 1);
+    for (std::size_t page_key = first_key; page_key <= last_key; ++page_key)
+    {
+        const std::size_t slot = find_range_slot(state, page_key);
+        if (slot < state.ranges.capacity && checked_at(state.ranges, slot).end == ptr_addr(end))
+        {
+            checked_at(state.ranges, slot) = secret_range_t{};
+            checked_at(state.ranges, slot).tombstone = true;
+        }
+    }
+}
+
+auto is_secret_range(const core_handle_t& handle, const void* ptr) noexcept -> bool
+{
+    if (ptr == nullptr || handle.root == nullptr)
     {
         return false;
     }
-    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    guard_t guard(g_range_lock);
-    for (std::size_t i = 0; i < g_range_count; ++i)
+    side_guard_t guard(handle);
+    const core_state_t& state = *handle.root;
+    const std::size_t key = range_key(state, ptr_addr(ptr));
+    const std::size_t slot = find_range_slot(state, key);
+    if (slot >= state.ranges.capacity)
     {
-        if (addr >= reinterpret_cast<std::uintptr_t>(g_ranges[i].begin) &&
-            addr < reinterpret_cast<std::uintptr_t>(g_ranges[i].end))
-        {
-            return true;
-        }
+        return false;
     }
-    return false;
+    const auto& entry = checked_at(state.ranges, slot);
+    return ptr_addr(ptr) >= entry.begin && ptr_addr(ptr) < entry.end;
 }
 
-auto register_handler_segment(void* ptr, std::size_t bytes,
+auto register_handler_segment(core_handle_t& handle, void* ptr, std::size_t bytes,
                               void (*release)(segment_t&) noexcept) noexcept -> void
 {
     if (ptr == nullptr)
     {
         return;
     }
-    guard_t guard(g_handler_lock);
-    const std::size_t existing = find_handler(ptr);
-    const std::size_t idx = existing < kHandlerCapacity ? existing : find_handler(nullptr);
-    if (idx < kHandlerCapacity)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    if (needs_growth(state.side_handlers.used, state.side_handlers.capacity))
     {
-        g_handlers[idx] = handler_entry_t{ptr, bytes, release};
+        (void)rehash_handlers(state);
+    }
+    const std::size_t existing = find_handler_slot(state.side_handlers, ptr);
+    const std::size_t slot = existing;
+    if (slot < state.side_handlers.capacity)
+    {
+        auto& entry = checked_at(state.side_handlers, slot);
+        entry = handler_rec_t{.ptr = ptr, .bytes = bytes, .active = true, .release = release};
+        return;
+    }
+    const std::size_t mask = state.side_handlers.capacity - 1;
+    std::size_t cursor = hash_word(ptr_addr(ptr)) & mask;
+    for (std::size_t step = 0; step < state.side_handlers.capacity; ++step)
+    {
+        auto& candidate = checked_at(state.side_handlers, cursor);
+        if (!candidate.active && !candidate.tombstone)
+        {
+            candidate = handler_rec_t{.ptr = ptr, .bytes = bytes, .active = true, .release = release};
+            ++state.side_handlers.used;
+            return;
+        }
+        cursor = (cursor + 1) & mask;
     }
 }
 
-auto unregister_handler_segment(void* ptr) noexcept -> void
+auto unregister_handler_segment(core_handle_t& handle, void* ptr) noexcept -> void
 {
     if (ptr == nullptr)
     {
         return;
     }
-    guard_t guard(g_handler_lock);
-    const std::size_t idx = find_handler(ptr);
-    if (idx < kHandlerCapacity)
+    side_guard_t guard(handle);
+    core_state_t& state = *handle.root;
+    const std::size_t slot = find_handler_slot(state.side_handlers, ptr);
+    if (slot < state.side_handlers.capacity)
     {
-        g_handlers[idx] = handler_entry_t{};
+        checked_at(state.side_handlers, slot) = handler_rec_t{};
+        checked_at(state.side_handlers, slot).tombstone = true;
     }
 }
 
-auto release_handler_segment(segment_t& seg) noexcept -> void
+auto release_handler_segment(core_handle_t& handle, segment_t& seg) noexcept -> void
 {
     if (seg.data == nullptr)
     {
@@ -466,14 +746,15 @@ auto release_handler_segment(segment_t& seg) noexcept -> void
     }
     void (*release)(segment_t&) noexcept = nullptr;
     {
-        guard_t guard(g_handler_lock);
-        const std::size_t idx = find_handler(seg.data);
-        if (idx == kHandlerCapacity)
+        side_guard_t guard(handle);
+        core_state_t& state = *handle.root;
+        const std::size_t slot = find_handler_slot(state.side_handlers, seg.data);
+        if (slot < state.side_handlers.capacity)
         {
-            return;
+            release = checked_at(state.side_handlers, slot).release;
+            checked_at(state.side_handlers, slot) = handler_rec_t{};
+            checked_at(state.side_handlers, slot).tombstone = true;
         }
-        release = g_handlers[idx].release;
-        g_handlers[idx] = handler_entry_t{};
     }
     if (release != nullptr)
     {
