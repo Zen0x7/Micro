@@ -1744,6 +1744,40 @@ struct alloc_result_t
     return true;
 }
 
+// Attaches a chunk from the scope's intrusive bump chain with room for span
+// bytes at align. Pool chunks are page-aligned, so align <= page_size holds.
+[[nodiscard]] auto ensure_bump_chunk(core_state_t& state, core_handle_t& handle, std::size_t span,
+                                     std::size_t align) noexcept -> bool
+{
+    if (handle.bump_chunk != kNoIndex)
+    {
+        auto& chunk = checked_at(state.chunks, handle.bump_chunk);
+        if (chunk.bump_generation != handle.bump_generation)
+        {
+            chunk.bump_generation = handle.bump_generation;
+            chunk.bump_used = 0;
+            handle.bump_offset = 0;
+        }
+        const std::size_t candidate = align_up(handle.bump_offset, align);
+        if (candidate <= chunk.bytes && span <= chunk.bytes - candidate)
+        {
+            return true;
+        }
+    }
+    const std::size_t chunk_index = acquire_bump_chunk(state, span + align);
+    if (chunk_index == kNoIndex)
+    {
+        return false;
+    }
+    auto& fresh = checked_at(state.chunks, chunk_index);
+    fresh.bump_generation = handle.bump_generation;
+    fresh.bump_used = 0;
+    fresh.bump_next = handle.bump_chunk;
+    handle.bump_chunk = chunk_index;
+    handle.bump_offset = 0;
+    return true;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) - (bytes, alignment) is the public API order
 [[nodiscard]] auto bump_path_alloc(core_state_t& state, core_handle_t& handle, std::size_t bytes,
                                    std::size_t alignment, bool secret,
@@ -1756,39 +1790,22 @@ struct alloc_result_t
     const std::size_t max_align = alignof(std::max_align_t);
     const std::size_t span = bytes == 0 ? 1 : bytes;
     const std::size_t align = alignment > max_align ? alignment : max_align;
-    if (span > std::numeric_limits<std::size_t>::max() - align)
+    if (span > std::numeric_limits<std::size_t>::max() - align ||
+        handle.bump_offset > std::numeric_limits<std::size_t>::max() - (align - 1))
     {
         return false;
     }
-    if (alignment <= max_align && span <= state.config.chunk_bytes)
+    // Pool chunks are page-aligned, so any alignment up to page_size is served
+    // from the shared bump chain. Only requests exceeding the page alignment
+    // need a dedicated one-shot chunk.
+    if (align <= state.page_size && span <= state.config.chunk_bytes)
     {
-        if (handle.bump_chunk == kNoIndex || checked_at(state.chunks, handle.bump_chunk).bytes <
-                                                 (handle.bump_offset + span + max_align))
-        {
-            const std::size_t chunk_index = acquire_bump_chunk(state, span + max_align);
-            if (chunk_index == kNoIndex)
-            {
-                return false;
-            }
-            auto& fresh = checked_at(state.chunks, chunk_index);
-            fresh.bump_generation = handle.bump_generation;
-            fresh.bump_used = 0;
-            fresh.bump_next = handle.bump_chunk;
-            handle.bump_chunk = chunk_index;
-            handle.bump_offset = 0;
-        }
-        auto& chunk = checked_at(state.chunks, handle.bump_chunk);
-        if (chunk.bump_generation != handle.bump_generation)
-        {
-            chunk.bump_generation = handle.bump_generation;
-            chunk.bump_used = 0;
-            handle.bump_offset = 0;
-        }
-        const std::size_t offset = align_up(handle.bump_offset, max_align);
-        if (offset > chunk.bytes || span > chunk.bytes - offset)
+        if (!ensure_bump_chunk(state, handle, span, align))
         {
             return false;
         }
+        auto& chunk = checked_at(state.chunks, handle.bump_chunk);
+        const std::size_t offset = align_up(handle.bump_offset, align);
         handle.bump_offset = offset + span;
         chunk.bump_used += span;
         chunk.in_use += span;
