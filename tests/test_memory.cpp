@@ -900,7 +900,9 @@ TEST(FragmentationInvariants, NonSecretScopeResetIsOOne)
         for (std::size_t idx = 0; idx < kCounts[trial]; ++idx)
         {
             auto result = try_alloc(scope, kBytes, 16);
-            ASSERT_TRUE(result.has_value());
+            ASSERT_TRUE(result.has_value())
+                << "F4: allocation failed at idx=" << idx << " trial=" << trial
+                << " error=" << static_cast<int>(result.error());
         }
 #if defined(MICRO_MEMORY_DEBUG)
         const auto before = debug_counters_of<thread_safe_t>(root);
