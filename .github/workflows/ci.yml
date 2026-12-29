@@ -215,7 +215,7 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
+            -DCMAKE_CXX_FLAGS="--coverage -O1 -g" \
             -DMICRO_BUILD_TESTS=ON \
             -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
       - name: build
@@ -224,7 +224,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j32
       - name: collect
         run: |
-          lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent
+          # gcov can emit spurious negative arc counts on atomic/lock-free code paths.
+          lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent,negative
           lcov --remove coverage.info '/usr/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent,unused
           genhtml coverage.info --output-directory coverage-html
       - name: upload to codecov
