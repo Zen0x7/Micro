@@ -87,7 +87,7 @@ jobs:
           dockerRunArgs: --user root
           install: |
             apt-get update
-            apt-get install -y --no-install-recommends clang cmake make git ca-certificates
+            apt-get install -y --no-install-recommends g++ cmake make git ca-certificates
           run: |
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
