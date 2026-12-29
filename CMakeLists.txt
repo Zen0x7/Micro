@@ -10,6 +10,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # CMake < 3.30 does not map CXX_STANDARD 23 to a compiler flag, which leaves
 # QEMU images (CMake 3.28) compiling in C++17 and hiding <expected>.
 if(CMAKE_VERSION VERSION_LESS 3.30)
+  # Unset CMAKE_CXX_STANDARD so CMake does not append its own -std= flag after
+  # ours; -std=c++23 becomes the single, authoritative dialect flag.
+  unset(CMAKE_CXX_STANDARD)
+  unset(CMAKE_CXX_STANDARD_REQUIRED)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-std=c++23>)
 endif()
 
