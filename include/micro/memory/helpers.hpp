@@ -3,10 +3,8 @@
 #ifndef MICRO_MEMORY_HELPERS_HPP
 #define MICRO_MEMORY_HELPERS_HPP
 
-#include <bit>
 #include <concepts>
 #include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <memory>
@@ -54,20 +52,32 @@ concept fallible_deallocator =
         } -> std::same_as<std::expected<void, memory_error_t>>;
     };
 
-template <class T, class Storage> auto aligned_slot(Storage& storage) noexcept -> T*
+template <class T, class Storage>
+    requires std::same_as<T, core_handle_t> || std::same_as<T, spsc_ring_t>
+auto aligned_slot(Storage& storage) noexcept -> T*
 {
-    static_assert(sizeof(T) <= storage_bytes);
-    static_assert(alignof(T) <= alignof(std::max_align_t));
-    auto* bytes = storage.state.data();
-    return std::launder(static_cast<T*>(static_cast<void*>(bytes)));
+    if constexpr (std::same_as<T, core_handle_t>)
+    {
+        return std::addressof(storage.handle);
+    }
+    else
+    {
+        return std::addressof(storage.ring);
+    }
 }
 
-template <class T, class Storage> auto aligned_slot(const Storage& storage) noexcept -> const T*
+template <class T, class Storage>
+    requires std::same_as<T, core_handle_t> || std::same_as<T, spsc_ring_t>
+auto aligned_slot(const Storage& storage) noexcept -> const T*
 {
-    static_assert(sizeof(T) <= storage_bytes);
-    static_assert(alignof(T) <= alignof(std::max_align_t));
-    const auto* bytes = storage.state.data();
-    return std::launder(static_cast<const T*>(static_cast<const void*>(bytes)));
+    if constexpr (std::same_as<T, core_handle_t>)
+    {
+        return std::addressof(storage.handle);
+    }
+    else
+    {
+        return std::addressof(storage.ring);
+    }
 }
 
 struct allocation_guard

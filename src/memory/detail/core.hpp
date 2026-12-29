@@ -28,9 +28,7 @@
 namespace micro::memory::detail
 {
 
-inline constexpr std::size_t kNoIndex = std::numeric_limits<std::size_t>::max();
 inline constexpr std::size_t kNoOffset = std::numeric_limits<std::size_t>::max();
-inline constexpr std::size_t kNameBytes = 32;
 inline constexpr std::size_t kMinClassBytes = 16;
 inline constexpr std::size_t kLoadPercent = 70;
 inline constexpr std::size_t kPercent = 100;
@@ -41,7 +39,6 @@ inline constexpr std::uint64_t kCanaryMixTwo = 0xBF58476D1CE4E5B9ULL;
 inline constexpr std::size_t kHashShift = 33;
 inline constexpr unsigned char kCanaryMaskByte = 0xFFU;
 inline constexpr std::size_t kMinInitialCapacity = 16;
-inline constexpr std::size_t kHotSlots = 16;
 inline constexpr std::size_t kHotCacheBytes = 8 << 10;
 inline constexpr std::size_t kHotAtomicSlots = 64;
 inline constexpr std::size_t kCacheLineBytes = 64;
@@ -50,9 +47,6 @@ inline constexpr std::size_t kCacheLineBytes = 64;
 {
     return capacity == 0 || (used + 1) * kPercent > capacity * kLoadPercent;
 }
-
-struct core_state_t;
-struct core_handle_t;
 
 template <class T> struct mmap_array_t
 {
@@ -125,21 +119,6 @@ inline auto checked_at(const mmap_array_t<T>& array, std::size_t index) noexcept
     }
     return std::span<const T>(array.data, array.capacity)[index];
 }
-
-enum class core_owner_kind_t : std::uint8_t
-{
-    root,
-    region,
-    thread,
-    scope
-};
-
-enum class sync_kind_t : std::uint8_t
-{
-    single_thread,
-    lock_free,
-    thread_safe
-};
 
 enum class path_t : std::uint8_t
 {
@@ -321,8 +300,6 @@ struct secret_slot_t
     std::size_t offset = 0;
 };
 
-struct core_handle_t;
-
 // Root-owned stable slot for one owner's published hot state. Slots are inline
 // in the root's mmap'd core_state_t (never relocated), so hot paths publish
 // with atomics while cold paths read them under the root lock. No thread ever
@@ -341,15 +318,6 @@ struct alignas(kCacheLineBytes) hot_owner_atomic_t
 // unoptimisable zeroing calls. Atomic so publishing before a lock or after
 // unlock is race-free. Publication stores to hot_owner_atomic_t are not
 // acquisitions.
-struct core_debug_counters_t
-{
-    std::size_t lock_acquisitions = 0;
-    std::size_t atomic_acquisitions = 0;
-    std::size_t bzero_calls = 0;
-    std::size_t mmap_calls = 0;
-    std::size_t munmap_calls = 0;
-};
-
 struct core_debug_counters_atomic_t
 {
     std::atomic<std::size_t> lock_acquisitions{0};
@@ -418,53 +386,6 @@ struct core_state_t
 #endif
 };
 
-struct hot_alloc_t
-{
-    void* ptr = nullptr;
-    std::size_t charged = 0;
-    bool active = false;
-};
-
-struct core_handle_t
-{
-    core_state_t* root = nullptr;
-    core_handle_t* parent = nullptr;
-    const void* id = nullptr;
-    std::size_t owner_index = kNoIndex;
-    std::size_t epoch = 0;
-    std::size_t parent_epoch = 0;
-    std::size_t scope_depth = 0;
-    std::size_t budget = 0;
-    std::size_t bytes_in_use = 0;
-    std::size_t allocations = 0;
-    std::size_t deallocations = 0;
-    std::size_t bump_chunk = kNoIndex;
-    std::size_t bump_offset = 0;
-    std::size_t bump_generation = 0;
-    std::size_t secret_head = kNoIndex;
-    std::array<char, kNameBytes> name{};
-    // Private hot-path cache: lives inside this resource's own storage and is
-    // touched ONLY by the owning thread (no lock, no atomic, no shared state).
-    // Budget headroom is reserved on the cold path and published to root-owned
-    // hot_publish state so other threads never access these stack fields.
-    std::byte* hot_data = nullptr;
-    std::size_t hot_chunk = kNoIndex;
-    std::size_t hot_capacity = 0;
-    std::size_t hot_cursor = 0;
-    std::size_t hot_live = 0;
-    std::size_t hot_reserved = 0;
-    std::size_t pending_allocs = 0;
-    std::size_t pending_deallocs = 0;
-    std::array<hot_alloc_t, kHotSlots> hot_slots{};
-    sync_kind_t sync_kind = sync_kind_t::single_thread;
-    core_owner_kind_t kind = core_owner_kind_t::root;
-    bool closed = false;
-    bool initialized = false;
-#ifdef MICRO_MEMORY_DEBUG
-    core_debug_counters_t final_counters{};
-#endif
-};
-
 inline constexpr std::size_t kLockFreeOwnershipBudget = 64;
 
 // Core state is root-owned: the root's compile-time Policy selects its
@@ -519,10 +440,6 @@ class spin_guard_t
     sync_members<lock_free_t>& sync_;
     bool held_;
 };
-
-static_assert(sizeof(core_handle_t) <= storage_bytes);
-static_assert(std::is_trivially_destructible_v<core_handle_t>);
-static_assert(std::is_trivially_copyable_v<core_handle_t>);
 
 [[nodiscard]] inline auto total_mapped(const core_state_t& state) noexcept -> std::size_t
 {

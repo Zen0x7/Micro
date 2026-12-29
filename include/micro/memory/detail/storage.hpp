@@ -6,6 +6,9 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory_resource>
 #include <micro/memory/types.hpp>
 #include <mutex>
 #include <shared_mutex>
@@ -16,6 +19,90 @@ namespace micro::memory::detail
 {
 
 inline constexpr std::size_t storage_bytes = 1024;
+inline constexpr std::size_t kNoIndex = std::numeric_limits<std::size_t>::max();
+inline constexpr std::size_t kNameBytes = 32;
+inline constexpr std::size_t kHotSlots = 16;
+
+struct core_state_t;
+
+enum class core_owner_kind_t : std::uint8_t
+{
+    root,
+    region,
+    thread,
+    scope
+};
+
+enum class sync_kind_t : std::uint8_t
+{
+    single_thread,
+    lock_free,
+    thread_safe
+};
+
+#ifdef MICRO_MEMORY_DEBUG
+struct core_debug_counters_t
+{
+    std::size_t lock_acquisitions = 0;
+    std::size_t atomic_acquisitions = 0;
+    std::size_t bzero_calls = 0;
+    std::size_t mmap_calls = 0;
+    std::size_t munmap_calls = 0;
+};
+#endif
+
+struct hot_alloc_t
+{
+    void* ptr = nullptr;
+    std::size_t charged = 0;
+    bool active = false;
+};
+
+// Per-resource handle stored directly in its typed storage; no byte-array
+// placement or pointer casting. Owned by the storage's enclosing resource.
+struct core_handle_t
+{
+    core_state_t* root = nullptr;
+    core_handle_t* parent = nullptr;
+    const void* id = nullptr;
+    std::size_t owner_index = kNoIndex;
+    std::size_t epoch = 0;
+    std::size_t parent_epoch = 0;
+    std::size_t scope_depth = 0;
+    std::size_t budget = 0;
+    std::size_t bytes_in_use = 0;
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    std::size_t bump_chunk = kNoIndex;
+    std::size_t bump_offset = 0;
+    std::size_t bump_generation = 0;
+    std::size_t secret_head = kNoIndex;
+    std::array<char, kNameBytes> name{};
+    // Private hot-path cache: lives inside this resource's own storage and is
+    // touched ONLY by the owning thread (no lock, no atomic, no shared state).
+    // Budget headroom is reserved on the cold path and published to root-owned
+    // hot_publish state so other threads never access these stack fields.
+    std::byte* hot_data = nullptr;
+    std::size_t hot_chunk = kNoIndex;
+    std::size_t hot_capacity = 0;
+    std::size_t hot_cursor = 0;
+    std::size_t hot_live = 0;
+    std::size_t hot_reserved = 0;
+    std::size_t pending_allocs = 0;
+    std::size_t pending_deallocs = 0;
+    std::array<hot_alloc_t, kHotSlots> hot_slots{};
+    sync_kind_t sync_kind = sync_kind_t::single_thread;
+    core_owner_kind_t kind = core_owner_kind_t::root;
+    bool closed = false;
+    bool initialized = false;
+#ifdef MICRO_MEMORY_DEBUG
+    core_debug_counters_t final_counters{};
+#endif
+};
+
+static_assert(sizeof(core_handle_t) <= storage_bytes);
+static_assert(std::is_trivially_destructible_v<core_handle_t>);
+static_assert(std::is_trivially_copyable_v<core_handle_t>);
 
 struct no_sync_t
 {
@@ -67,34 +154,63 @@ template <> struct is_lock_or_atomic<std::shared_mutex> : std::true_type
 
 template <class T> inline constexpr bool is_lock_or_atomic_v = is_lock_or_atomic<T>::value;
 
+struct spsc_ring_t
+{
+    static constexpr std::size_t kCapacity = 16;
+    static constexpr std::size_t kMask = kCapacity - 1;
+
+    std::pmr::memory_resource* parent = nullptr;
+    std::array<segment_t, kCapacity> slots{};
+};
+
+static_assert(sizeof(spsc_ring_t) <= storage_bytes);
+
 template <memory_policy Policy> struct process_memory_storage : sync_members<Policy>
 {
-    alignas(std::max_align_t) std::array<std::byte, storage_bytes> state{};
+    core_handle_t handle{};
 };
 
 template <memory_policy Policy> struct region_storage : sync_members<Policy>
 {
-    alignas(std::max_align_t) std::array<std::byte, storage_bytes> state{};
+    core_handle_t handle{};
 };
 
 template <memory_policy Policy> struct thread_memory_storage : sync_members<Policy>
 {
-    alignas(std::max_align_t) std::array<std::byte, storage_bytes> state{};
+    core_handle_t handle{};
 };
 
 template <memory_policy Policy> struct scoped_memory_storage : sync_members<Policy>
 {
-    alignas(std::max_align_t) std::array<std::byte, storage_bytes> state{};
+    core_handle_t handle{};
 };
 
 template <memory_policy Policy> struct spsc_chunk_queue_storage : sync_members<Policy>
 {
-    alignas(std::max_align_t) std::array<std::byte, storage_bytes> state{};
+    core_handle_t handle{};
+    spsc_ring_t ring{};
 };
+
+template <class Storage> auto core_handle_of(Storage& storage) noexcept -> core_handle_t&
+{
+    return storage.handle;
+}
+
+template <class Storage>
+auto core_handle_of(const Storage& storage) noexcept -> const core_handle_t&
+{
+    return storage.handle;
+}
+
+template <class Storage> auto init_core_handle(Storage& storage) noexcept -> core_handle_t&
+{
+    storage.handle = core_handle_t{};
+    return storage.handle;
+}
 
 template <class S>
 concept no_lock_no_atomic_storage = !is_lock_or_atomic_v<S> && std::is_base_of_v<no_sync_t, S> &&
-                                    std::is_trivially_copyable_v<decltype(S::state)>;
+                                    std::is_trivially_copyable_v<decltype(S::handle)>;
 
 static_assert(std::is_empty_v<sync_members<single_thread_t>>);
 static_assert(!is_lock_or_atomic_v<sync_members<single_thread_t>>);

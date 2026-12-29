@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <micro/memory/helpers.hpp>
@@ -9,17 +8,6 @@
 
 namespace micro::memory::detail
 {
-
-struct spsc_ring_t
-{
-    static constexpr std::size_t kCapacity = 16;
-    static constexpr std::size_t kMask = kCapacity - 1;
-
-    std::pmr::memory_resource* parent = nullptr;
-    std::array<segment_t, kCapacity> slots{};
-};
-
-static_assert(sizeof(spsc_ring_t) <= storage_bytes);
 
 auto try_allocate(std::pmr::memory_resource& res, std::size_t bytes, std::size_t alignment,
                   bool secret) noexcept -> std::expected<void*, memory_error_t>

@@ -13,35 +13,14 @@
 namespace micro::memory
 {
 
-namespace
-{
-
-template <class Storage> auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
-{
-    return *std::construct_at(detail::aligned_slot<detail::core_handle_t>(storage));
-}
-
-template <class Storage> auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
-{
-    return *detail::aligned_slot<detail::core_handle_t>(storage);
-}
-
-template <class Storage>
-auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handle_t&
-{
-    return *detail::aligned_slot<detail::core_handle_t>(storage);
-}
-
-} // namespace
-
 template <class Policy>
 template <class RegionPolicy>
 thread_memory_t<Policy>::thread_memory_t(region_t<RegionPolicy>& region) noexcept
     : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>()),
       lifecycle_{detail::make_cleanup<thread_memory_t>(this), this}
 {
-    auto& handle = init_core_handle(storage_);
-    auto& parent_handle = core_handle_of(region.storage_);
+    auto& handle = detail::init_core_handle(storage_);
+    auto& parent_handle = detail::core_handle_of(region.storage_);
     if (!detail::core_init<Policy>(handle, parent_handle.root->config, &handle, std::string_view{},
                                    0, detail::core_owner_kind_t::thread, &parent_handle))
     {
@@ -51,7 +30,7 @@ thread_memory_t<Policy>::thread_memory_t(region_t<RegionPolicy>& region) noexcep
 
 template <class Policy> auto thread_memory_t<Policy>::cleanup_resources() noexcept -> void
 {
-    auto& handle = core_handle_of(storage_);
+    auto& handle = detail::core_handle_of(storage_);
     if (handle.initialized)
     {
         detail::core_unregister(handle);
@@ -63,8 +42,8 @@ thread_memory_t<Policy>::thread_memory_t(thread_memory_t&& other) noexcept
     : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>()),
       lifecycle_{detail::make_cleanup<thread_memory_t>(this), this}
 {
-    auto& src = core_handle_of(other.storage_);
-    auto& dst = init_core_handle(storage_);
+    auto& src = detail::core_handle_of(other.storage_);
+    auto& dst = detail::init_core_handle(storage_);
     dst = src;
     src = detail::core_handle_t{};
     detail::core_rebind(dst, &dst);
@@ -78,14 +57,14 @@ auto thread_memory_t<Policy>::scope(budget_t budget) noexcept -> scoped_memory_t
 
 template <class Policy> auto thread_memory_t<Policy>::stats() const noexcept -> memory_stats_t
 {
-    return detail::core_stats(core_handle_of(storage_));
+    return detail::core_stats(detail::core_handle_of(storage_));
 }
 
 #ifdef MICRO_MEMORY_DEBUG
 template <class Policy>
 auto thread_memory_t<Policy>::debug_counters() const noexcept -> detail::core_debug_counters_t
 {
-    return detail::core_debug_counters(core_handle_of(storage_));
+    return detail::core_debug_counters(detail::core_handle_of(storage_));
 }
 #endif
 
@@ -93,7 +72,7 @@ template <class Policy>
 auto thread_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void*, memory_error_t>
 {
-    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, false);
+    return detail::core_allocate(detail::core_handle_of(storage_), bytes, alignment, false);
 }
 
 template <class Policy>
@@ -102,7 +81,7 @@ auto thread_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
     -> std::expected<void*, memory_error_t>
 {
     (void)secret;
-    return detail::core_allocate(core_handle_of(storage_), bytes, alignment, true);
+    return detail::core_allocate(detail::core_handle_of(storage_), bytes, alignment, true);
 }
 
 template <class Policy>
@@ -110,7 +89,7 @@ auto thread_memory_t<Policy>::deallocate(void* ptr, std::size_t bytes,
                                          std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
-    return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
+    return detail::core_deallocate(detail::core_handle_of(storage_), ptr, bytes, alignment);
 }
 
 template class thread_memory_t<single_thread_t>;
