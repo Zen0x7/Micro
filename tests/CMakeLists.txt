@@ -24,6 +24,12 @@ function(micro_add_test_target _name)
     target_compile_definitions(${_name} PRIVATE __SANITIZE_THREAD__)
   endif()
 
+  if(CMAKE_CXX_FLAGS MATCHES "fsanitize=address" OR CMAKE_CXX_FLAGS MATCHES "fsanitize=leak")
+    # Clang does not always predefine __SANITIZE_ADDRESS__; ASan runtime mappings
+    # pollute /proc/self/maps deltas, so L7 uses core counters instead.
+    target_compile_definitions(${_name} PRIVATE MICRO_TESTS_ASAN)
+  endif()
+
   get_property(_pch_owner GLOBAL PROPERTY MICRO_TEST_PCH_OWNER)
   if(_pch_owner)
     target_precompile_headers(${_name} PRIVATE REUSE_FROM ${_pch_owner})
