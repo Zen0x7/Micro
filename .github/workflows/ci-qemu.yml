@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+# Emulated clang-tidy 18 cannot parse C++23 <expected> from libstdc++ 13/14;
+# static analysis with clang-tidy 21 runs on native amd64/arm64 workflows.
+
 jobs:
   build-debug-multiarch:
     name: build (Debug, ${{ matrix.arch }})
@@ -34,6 +37,7 @@ jobs:
             set -euo pipefail
             SECONDS=0
             cmake -S . -B build \
+              -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
               -DMICRO_BUILD_TESTS=ON \
@@ -84,6 +88,7 @@ jobs:
             apt-get install -y --no-install-recommends clang cmake make git ca-certificates
           run: |
             cmake -S . -B build \
+              -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
               -DMICRO_BUILD_TESTS=ON \
@@ -113,6 +118,7 @@ jobs:
             apt-get install -y --no-install-recommends g++ cmake make git ca-certificates
           run: |
             cmake -S . -B build \
+              -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
               -DCMAKE_CXX_FLAGS="-fsanitize=undefined -g -O1" \

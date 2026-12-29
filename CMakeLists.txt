@@ -88,9 +88,12 @@ foreach(_t micro micro_shared)
   endif()
 endforeach()
 
-find_program(CLANG_TIDY_EXE NAMES clang-tidy)
-if(CLANG_TIDY_EXE)
-  set_target_properties(micro PROPERTIES CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
+option(MICRO_ENABLE_CLANG_TIDY "Run clang-tidy on the library target" ON)
+if(MICRO_ENABLE_CLANG_TIDY)
+  find_program(CLANG_TIDY_EXE NAMES clang-tidy)
+  if(CLANG_TIDY_EXE)
+    set_target_properties(micro PROPERTIES CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
+  endif()
 endif()
 
 configure_file(
