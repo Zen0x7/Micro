@@ -59,11 +59,7 @@ template <class T, class Storage> auto aligned_slot(Storage& storage) noexcept -
     static_assert(sizeof(T) <= storage_bytes);
     static_assert(alignof(T) <= alignof(std::max_align_t));
     auto* bytes = storage.state.data();
-    if ((std::bit_cast<std::uintptr_t>(bytes) % alignof(T)) != 0U)
-    {
-        std::abort();
-    }
-    return std::launder(std::bit_cast<T*>(bytes));
+    return std::launder(static_cast<T*>(static_cast<void*>(bytes)));
 }
 
 template <class T, class Storage> auto aligned_slot(const Storage& storage) noexcept -> const T*
@@ -71,11 +67,7 @@ template <class T, class Storage> auto aligned_slot(const Storage& storage) noex
     static_assert(sizeof(T) <= storage_bytes);
     static_assert(alignof(T) <= alignof(std::max_align_t));
     const auto* bytes = storage.state.data();
-    if ((std::bit_cast<std::uintptr_t>(bytes) % alignof(T)) != 0U)
-    {
-        std::abort();
-    }
-    return std::launder(std::bit_cast<const T*>(bytes));
+    return std::launder(static_cast<const T*>(static_cast<const void*>(bytes)));
 }
 
 struct allocation_guard
