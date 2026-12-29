@@ -22,7 +22,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake g++ ccache
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21 clang-tidy-21
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -97,7 +98,8 @@ jobs:
           # <expected> from libstdc++ 14; pin clang-tidy 21 as on amd64.
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21 clang-tidy-21
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -140,7 +142,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang mold
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21 clang-tidy-21
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - name: configure
         run: |
           cmake -S . -B build \
@@ -176,7 +179,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang ccache
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21 clang-tidy-21
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache

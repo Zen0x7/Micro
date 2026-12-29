@@ -40,6 +40,7 @@ jobs:
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DMICRO_BUILD_TESTS=ON \
               -DMICRO_MEMORY_DEBUG=ON 2>&1 | tee build.log
             cmake --build build -j4 2>&1 | tee -a build.log
@@ -91,6 +92,7 @@ jobs:
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4
@@ -121,7 +123,7 @@ jobs:
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
-              -DCMAKE_CXX_FLAGS="-fsanitize=undefined -g -O1" \
+              -DCMAKE_CXX_FLAGS="-std=c++23 -fsanitize=undefined -g -O1" \
               -DMICRO_BUILD_TESTS=ON \
               -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
             cmake --build build -j4

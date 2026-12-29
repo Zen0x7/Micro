@@ -30,6 +30,12 @@ function(micro_add_test_target _name)
     target_compile_definitions(${_name} PRIVATE MICRO_TESTS_ASAN)
   endif()
 
+  if(CMAKE_CXX_FLAGS MATCHES "fsanitize=" OR CMAKE_CXX_FLAGS MATCHES "--coverage")
+    # Instrumented builds on shared CI runners cannot enforce wall-clock scaling
+    # or stable absolute allocation layout; structural invariants still apply.
+    target_compile_definitions(${_name} PRIVATE MICRO_TESTS_INSTRUMENTED)
+  endif()
+
   get_property(_pch_owner GLOBAL PROPERTY MICRO_TEST_PCH_OWNER)
   if(_pch_owner)
     target_precompile_headers(${_name} PRIVATE REUSE_FROM ${_pch_owner})

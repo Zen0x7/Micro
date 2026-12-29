@@ -31,6 +31,7 @@ jobs:
           cmake -S . -B build \
             -DMICRO_ENABLE_CLANG_TIDY=OFF \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-std=c++23" \
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DMICRO_BUILD_TESTS=OFF \
             -DMICRO_BUILD_BENCHMARKS=OFF \
@@ -64,6 +65,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DMICRO_BUILD_TESTS=OFF \
               -DMICRO_BUILD_BENCHMARKS=OFF \
@@ -95,6 +97,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DMICRO_BUILD_TESTS=OFF \
               -DMICRO_BUILD_BENCHMARKS=OFF \
@@ -126,6 +129,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DMICRO_BUILD_TESTS=OFF \
               -DMICRO_BUILD_BENCHMARKS=OFF \
@@ -157,6 +161,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DMICRO_BUILD_TESTS=OFF \
               -DMICRO_BUILD_BENCHMARKS=OFF \
@@ -188,6 +193,7 @@ jobs:
             cmake -S . -B build \
               -DMICRO_ENABLE_CLANG_TIDY=OFF \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-std=c++23" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DMICRO_BUILD_TESTS=OFF \
               -DMICRO_BUILD_BENCHMARKS=OFF \
