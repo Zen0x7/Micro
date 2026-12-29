@@ -37,13 +37,45 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMICRO_BUILD_TESTS=ON \
-            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+            -DMICRO_MEMORY_DEBUG=ON
       - name: build
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-        run: cmake --build build -j4
+        run: |
+          set -o pipefail
+          SECONDS=0
+          cmake --build build -j4 2>&1 | tee build.log
+          echo "MICRO_BUILD_SECONDS=$SECONDS" >> "$GITHUB_ENV"
       - name: test
         run: ctest --test-dir build --output-on-failure -j32
+      - name: compile-time and size budget gate
+        run: |
+          set -euo pipefail
+          max_tu=$(sed -n 's/^Elapsed time (seconds): \([0-9][0-9]*\.[0-9]*\).*/\1/p' build.log | sort -nr | head -n1 || true)
+          echo "slowest TU seconds: ${max_tu:-0}"
+          if [ -n "$max_tu" ] && [ "$(awk -v t="$max_tu" 'BEGIN { print (t > 300) ? 1 : 0 }')" = 1 ]; then
+            echo "single TU compile exceeded 300s"; exit 1
+          fi
+          if [ "${MICRO_BUILD_SECONDS:-0}" -gt 900 ]; then
+            echo "build exceeded 900s budget"; exit 1
+          fi
+          biggest_obj=$(find build -name '*.o' -not -path 'build/_deps/*' -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest object: $biggest_obj"
+          if [ "${biggest_obj%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "per-TU object exceeds 64 MiB"; exit 1
+          fi
+          biggest_bin=$(find build/tests -maxdepth 1 -type f -executable -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest test binary: $biggest_bin"
+          if [ "${biggest_bin%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "test binary exceeds 64 MiB"; exit 1
+          fi
+      - name: install
+        run: sudo cmake --install build
+      - name: contract test
+        run: |
+          cmake -S tests/contract -B build-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract -j4
+          ./build-contract/contract-check
 
   build-arm64:
     name: build (Release, arm64)
@@ -105,7 +137,11 @@ jobs:
       - name: build
         run: cmake --build build -j4
       - name: run
-        run: ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+        run: |
+          ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+          if [ -x ./build/benchmarks/micro_bench_memory ]; then
+            ./build/benchmarks/micro_bench_memory --benchmark_min_time=0.1
+          fi
 
   sanitizer-arm64:
     name: sanitizer (${{ matrix.sanitizer }}, arm64)

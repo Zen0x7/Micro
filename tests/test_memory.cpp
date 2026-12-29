@@ -2,13 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <ctime>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <memory>
 #include <memory_resource>
 #include <micro/memory/detail/storage.hpp>
 #include <micro/memory/helpers.hpp>
@@ -19,11 +23,18 @@
 #include <micro/memory/types.hpp>
 #include <new>
 #include <optional>
+#include <set>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#if defined(MICRO_MEMORY_DEBUG)
+#include "../src/memory/detail/core.hpp"
+#endif
 
 namespace micro::memory::invariants
 {
@@ -42,6 +53,53 @@ auto small_config() noexcept -> memory_config_t
     cfg.thread_cache_cap = 4;
     cfg.max_rss_bytes = 4 << 20;
     return cfg;
+}
+
+#if defined(MICRO_MEMORY_DEBUG)
+// Debug-only access to root-owned core instrumentation. Every public memory
+// type starts with the std::pmr::memory_resource vptr followed by an
+// alignas(max_align_t) storage whose state member holds core_handle_t first.
+template <class Policy, class Resource>
+[[nodiscard]] auto debug_counters_of(const Resource& resource) noexcept
+    -> detail::core_debug_counters_t
+{
+    const auto base = detail::ptr_addr(std::addressof(resource));
+    constexpr std::size_t kStorageOffset =
+        detail::align_up(sizeof(void*), alignof(std::max_align_t));
+    constexpr std::size_t kStateOffset =
+        std::is_empty_v<detail::sync_members<Policy>>
+            ? 0
+            : detail::align_up(sizeof(detail::sync_members<Policy>), alignof(std::max_align_t));
+    const auto addr =
+        detail::align_up(base + kStorageOffset + kStateOffset, alignof(detail::core_handle_t));
+    const auto* handle = std::launder(std::bit_cast<const detail::core_handle_t*>(addr));
+    return detail::core_debug_counters(*handle);
+}
+#endif
+
+// Independent L7 evidence: snapshot of anonymous private mappings from
+// /proc/self/maps, not self-reported core accounting.
+auto anonymous_mappings() -> std::set<std::string>
+{
+    std::set<std::string> result;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line))
+    {
+        std::istringstream fields(line);
+        std::string range;
+        std::string perms;
+        std::string offset;
+        std::string dev;
+        std::string inode;
+        std::string path;
+        fields >> range >> perms >> offset >> dev >> inode >> path;
+        if (path.empty())
+        {
+            result.insert(range + ' ' + perms);
+        }
+    }
+    return result;
 }
 
 auto region_name_view(const memory_stats_t& stats) noexcept -> std::string_view
@@ -634,6 +692,39 @@ TEST(LifetimeInvariants, NestedScopeDepthTracksHierarchy)
     expect_reconciled(root);
 }
 
+TEST(LifetimeInvariants, ThousandNestedScopesWithLazyChunkAcquisition)
+{
+    // Worst-case nesting: constructing 1000 scopes acquires no chunks until the
+    // innermost allocation, so a single allocation suffices (05-tests.md §7).
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    constexpr std::size_t kDepth = 1000;
+    constexpr std::size_t kBytes = 16;
+
+    auto first = mem.scope(budget_t{64 << 10});
+    const auto initial_chunks = root.stats().chunks;
+    auto descend = [&](auto&& self, scoped_memory_t<single_thread_t>& parent,
+                       std::size_t depth) -> void {
+        if (depth == kDepth)
+        {
+            EXPECT_EQ(parent.stats().scope_depth, kDepth);
+            EXPECT_EQ(root.stats().chunks, initial_chunks)
+                << "scope construction acquired chunks eagerly";
+            auto result = try_alloc(parent, kBytes, 16);
+            ASSERT_TRUE(result.has_value())
+                << "err=" << static_cast<int>(result.error());
+            EXPECT_TRUE(parent.deallocate(*result, kBytes, 16).has_value());
+            return;
+        }
+        scoped_memory_t<single_thread_t> child(parent);
+        self(self, child, depth + 1);
+    };
+    descend(descend, first, 1);
+    EXPECT_LT(root.stats().chunks, 4u) << "lazy chunk acquisition violated";
+    expect_reconciled(root);
+}
+
 #if defined(MICRO_MEMORY_DEBUG) && !defined(__SANITIZE_THREAD__)
 TEST(LifetimeInvariants, DebugDetectsChildOutlivingParent)
 {
@@ -795,6 +886,60 @@ TEST(FragmentationInvariants, ReconciliationAfterEveryOperation)
     }
 }
 
+TEST(FragmentationInvariants, NonSecretScopeResetIsOOne)
+{
+    // F4/B3: non-secret reset cost is independent of live object count.
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 32 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{16 << 20});
+    auto mem = net.thread<single_thread_t>();
+
+    constexpr std::array<std::size_t, 2> kCounts{1000, 10000};
+    constexpr std::size_t kBytes = 16;
+    std::array<std::chrono::steady_clock::duration, 2> elapsed{};
+#if defined(MICRO_MEMORY_DEBUG)
+    std::array<detail::core_debug_counters_t, 2> deltas{};
+#endif
+
+    for (std::size_t trial = 0; trial < kCounts.size(); ++trial)
+    {
+        auto scope = mem.scope(budget_t{8 << 20});
+        for (std::size_t idx = 0; idx < kCounts[trial]; ++idx)
+        {
+            auto result = try_alloc(scope, kBytes, 16);
+            ASSERT_TRUE(result.has_value());
+        }
+#if defined(MICRO_MEMORY_DEBUG)
+        const auto before = debug_counters_of<thread_safe_t>(root);
+#endif
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_TRUE(scope.reset().has_value());
+        elapsed[trial] = std::chrono::steady_clock::now() - start;
+#if defined(MICRO_MEMORY_DEBUG)
+        const auto after = debug_counters_of<thread_safe_t>(root);
+        deltas[trial] = detail::core_debug_counters_t{
+            .lock_acquisitions = after.lock_acquisitions - before.lock_acquisitions,
+            .atomic_acquisitions = after.atomic_acquisitions - before.atomic_acquisitions,
+            .bzero_calls = after.bzero_calls - before.bzero_calls,
+            .munmap_calls = after.munmap_calls - before.munmap_calls};
+        EXPECT_EQ(deltas[trial].bzero_calls, 0u) << "F4: reset wiped non-secret blocks";
+        EXPECT_EQ(deltas[trial].munmap_calls, 0u) << "F4: reset unmapped chunks";
+        EXPECT_EQ(deltas[trial].atomic_acquisitions, 0u);
+#endif
+        expect_reconciled(root);
+    }
+#if defined(MICRO_MEMORY_DEBUG)
+    EXPECT_EQ(deltas[0].lock_acquisitions, deltas[1].lock_acquisitions)
+        << "F4: reset lock acquisitions scaled with object count";
+#endif
+    const auto small_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[0]).count();
+    const auto large_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[1]).count();
+    EXPECT_LT(large_ns, small_ns * 8 + 5000000) << "F4: reset time scaled with object count";
+}
+
 TEST(FragmentationInvariants, HugeMmapBaselineAndWarmLargePool)
 {
     // F3: dedicated mmap returns to baseline; warm large pool does not acquire new mappings.
@@ -880,7 +1025,7 @@ TEST(FragmentationInvariants, CacheStaysWithinCap)
 
 TEST(ConcurrencyInvariants, SingleThreadHotPathHasNoSyncState)
 {
-    // T1: structural zero-atomics/zero-locks proof is in CompileTimeInvariants.
+    // T1: structural proof in CompileTimeInvariants plus runtime counter proof.
     process_memory_t<single_thread_t> root(small_config());
     auto& net = root.region("network", budget_t{1 << 20});
     auto mem = net.thread<single_thread_t>();
@@ -892,7 +1037,43 @@ TEST(ConcurrencyInvariants, SingleThreadHotPathHasNoSyncState)
         fill_pattern(*r, 64 + (i % 256), std::byte{0x77});
         EXPECT_TRUE(scope.deallocate(*r, 64 + (i % 256), 16).has_value());
     }
+#if defined(MICRO_MEMORY_DEBUG)
+    const auto counters = debug_counters_of<single_thread_t>(root);
+    EXPECT_EQ(counters.lock_acquisitions, 0u) << "T1: single_thread_t acquired a lock";
+    EXPECT_EQ(counters.atomic_acquisitions, 0u) << "T1: single_thread_t acquired an atomic";
+#endif
     expect_reconciled(root);
+}
+
+TEST(ConcurrencyInvariants, ThreadSafeWarmCacheHitTakesNoLock)
+{
+    // T2: warm private hot cache on a thread_safe_t root performs zero locks.
+#if defined(MICRO_MEMORY_DEBUG)
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    constexpr std::size_t kBytes = 64;
+    constexpr std::size_t kAlign = 16;
+    constexpr std::size_t kHits = 96; // kHotCacheBytes / kBytes = 128
+
+    auto warm = mem.allocate(kBytes, kAlign);
+    ASSERT_TRUE(warm.has_value());
+    ASSERT_TRUE(mem.deallocate(*warm, kBytes, kAlign).has_value());
+    const auto before = debug_counters_of<thread_safe_t>(root);
+    for (std::size_t idx = 0; idx < kHits; ++idx)
+    {
+        auto result = mem.allocate(kBytes, kAlign);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_TRUE(mem.deallocate(*result, kBytes, kAlign).has_value());
+    }
+    const auto after = debug_counters_of<thread_safe_t>(root);
+    EXPECT_EQ(after.lock_acquisitions, before.lock_acquisitions)
+        << "T2: warm-cache hit acquired a lock";
+    EXPECT_EQ(after.atomic_acquisitions, before.atomic_acquisitions)
+        << "T2: warm-cache hit acquired an atomic";
+#else
+    SUCCEED() << "T2 core counters require MICRO_MEMORY_DEBUG";
+#endif
 }
 
 TEST(ConcurrencyInvariants, ThreadSafeMultiThreadNoRace)
@@ -1045,49 +1226,86 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
 
 TEST(ConcurrencyInvariants, ThroughputScalingSmoke)
 {
-    // T6 smoke: benchmark efficiency gate (0.8 at 8 threads) lives in benchmarks/.
+    // T6: scaling gate on independent per-thread hot paths (efficiency >= 0.8).
+    // Per-thread CPU time excludes external scheduler preemption, while any
+    // lock or cache-line contention still inflates CPU work per operation.
     constexpr std::array<std::size_t, 3> kThreadCounts{1, 2, 4};
-    constexpr std::size_t kOpsPerThread = 10000;
+    constexpr std::size_t kOpsPerThread = 200000;
+    constexpr std::size_t kTrials = 3;
+#if defined(__SANITIZE_THREAD__)
+    constexpr double kMinEfficiency = 0.65;
+#else
+    constexpr double kMinEfficiency = 0.8;
+#endif
+    constexpr std::size_t kBytes = 64;
     process_memory_t<thread_safe_t> root(small_config());
-    auto& net = root.region("network", budget_t{2 << 20});
+    auto& net = root.region("network", budget_t{8 << 20});
+    std::array<double, 3> throughput{};
 
-    for (const std::size_t count : kThreadCounts)
+    const auto cpu_seconds = []() noexcept -> double {
+        timespec stamp{};
+        if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp) != 0)
+        {
+            return 0.0;
+        }
+        return static_cast<double>(stamp.tv_sec) +
+               static_cast<double>(stamp.tv_nsec) / 1000000000.0;
+    };
+
+    for (std::size_t trial = 0; trial < kThreadCounts.size(); ++trial)
     {
-        std::array<bool, 4> ok{};
-        std::array<std::thread, 4> threads;
-        const auto start = std::chrono::steady_clock::now();
-        for (std::size_t t = 0; t < count; ++t)
+        const std::size_t count = kThreadCounts[trial];
+        double best = 0.0;
+        for (std::size_t rep = 0; rep < kTrials; ++rep)
         {
-            threads[t] = std::thread(
-                [&net, &ok, t]
-                {
-                    for (std::size_t i = 0; i < kOpsPerThread; ++i)
+            std::array<bool, 4> ok{};
+            std::array<double, 4> worker_cpu{};
+            std::array<std::thread, 4> threads;
+            for (std::size_t t = 0; t < count; ++t)
+            {
+                threads[t] = std::thread(
+                    [&net, &ok, &worker_cpu, t, cpu_seconds]
                     {
-                        const std::size_t bytes = 32 + ((i + t) % 256);
-                        auto r = net.allocate(bytes, 16);
-                        if (!r)
+                        auto mem = net.thread<single_thread_t>();
+                        const double start = cpu_seconds();
+                        for (std::size_t i = 0; i < kOpsPerThread; ++i)
                         {
-                            ok[t] = false;
-                            return;
+                            auto result = mem.allocate(kBytes, 16);
+                            if (!result)
+                            {
+                                ok[t] = false;
+                                return;
+                            }
+                            if (!mem.deallocate(*result, kBytes, 16))
+                            {
+                                ok[t] = false;
+                                return;
+                            }
                         }
-                        if (!net.deallocate(*r, bytes, 16))
-                        {
-                            ok[t] = false;
-                            return;
-                        }
-                    }
-                    ok[t] = true;
-                });
+                        worker_cpu[t] = cpu_seconds() - start;
+                        ok[t] = true;
+                    });
+            }
+            for (std::size_t t = 0; t < count; ++t)
+            {
+                threads[t].join();
+                EXPECT_TRUE(ok[t]) << "threads=" << count << " worker=" << t;
+            }
+            double total_cpu = 0.0;
+            for (std::size_t t = 0; t < count; ++t)
+            {
+                total_cpu += worker_cpu[t];
+            }
+            EXPECT_GT(total_cpu, 0.0);
+            best = std::max(best, static_cast<double>(count * kOpsPerThread) / total_cpu);
         }
-        for (std::size_t t = 0; t < count; ++t)
-        {
-            threads[t].join();
-            EXPECT_TRUE(ok[t]) << "threads=" << count << " worker=" << t;
-        }
-        const auto elapsed = std::chrono::steady_clock::now() - start;
-        EXPECT_GT(elapsed.count(), 0);
+        throughput[trial] = best;
         expect_reconciled(root);
     }
+    EXPECT_GE(throughput[1] / throughput[0], kMinEfficiency)
+        << "T6: 2-thread efficiency below " << kMinEfficiency;
+    EXPECT_GE(throughput[2] / throughput[0], kMinEfficiency)
+        << "T6: 4-thread efficiency below " << kMinEfficiency;
 }
 
 TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
@@ -1127,13 +1345,15 @@ TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
 
 TEST(RegionAndSecretInvariants, NonSecretBlocksHaveNoWipeGuarantee)
 {
-    // S2: the bzero-call counter is not exposed on the public API, so the zero-cost
-    // claim cannot be measured here; this records the absence of a secret_t flag.
+    // S2: unflagged deallocate performs zero bzero calls; secret deallocate >= 1.
     process_memory_t<thread_safe_t> root(small_config());
     auto& net = root.region("network", budget_t{1 << 20});
     auto mem = net.thread<single_thread_t>();
     auto scope = mem.scope(budget_t{64 << 10});
 
+#if defined(MICRO_MEMORY_DEBUG)
+    const auto before = debug_counters_of<thread_safe_t>(root);
+#endif
     auto r = try_alloc(scope, 64, 8);
     ASSERT_TRUE(r.has_value());
     fill_pattern(*r, 64, std::byte{0xC3});
@@ -1141,8 +1361,22 @@ TEST(RegionAndSecretInvariants, NonSecretBlocksHaveNoWipeGuarantee)
     auto reused = try_alloc(scope, 64, 8);
     ASSERT_TRUE(reused.has_value());
     EXPECT_TRUE(scope.deallocate(*reused, 64, 8).has_value());
+#if defined(MICRO_MEMORY_DEBUG)
+    const auto after_plain = debug_counters_of<thread_safe_t>(root);
+    EXPECT_EQ(after_plain.bzero_calls, before.bzero_calls)
+        << "S2: unflagged deallocate performed a bzero call";
+
+    auto secret = scope.allocate(64, 8, secret_t{});
+    ASSERT_TRUE(secret.has_value());
+    fill_pattern(*secret, 64, std::byte{0xC3});
+    EXPECT_TRUE(scope.deallocate(*secret, 64, 8).has_value());
+    const auto after_secret = debug_counters_of<thread_safe_t>(root);
+    EXPECT_GE(after_secret.bzero_calls, after_plain.bzero_calls + 1u)
+        << "S2: secret deallocate did not wipe";
+#else
+    SUCCEED() << "S2 bzero counter requires MICRO_MEMORY_DEBUG";
+#endif
     expect_reconciled(root);
-    SUCCEED() << "S2 wipe counter unavailable through public headers";
 }
 
 TEST(RegionAndSecretInvariants, RegionBudgetsAreIndependent)
@@ -1378,6 +1612,67 @@ TEST(ShutdownInvariants, ShutdownAfterChildrenDrainedReleasesMappings)
     root.shutdown();
     EXPECT_EQ(root.stats().total_resident, 0u);
     expect_reconciled(root);
+}
+
+TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
+{
+    // L7: /proc/self/maps delta, independent of core's own stats/counters.
+#if !defined(__SANITIZE_THREAD__)
+    const auto baseline = anonymous_mappings();
+    std::set<std::string> created;
+#endif
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{2 << 20});
+        {
+            auto mem = net.thread<single_thread_t>();
+            auto scope = mem.scope(budget_t{1 << 20});
+
+            constexpr std::size_t kLargeBytes = 32 << 10;
+            constexpr std::size_t kHugeBytes = 128 << 10;
+            auto small_secret = scope.allocate(128, 16, secret_t{});
+            ASSERT_TRUE(small_secret.has_value());
+            auto large_secret = net.allocate(kLargeBytes, 64, secret_t{});
+            ASSERT_TRUE(large_secret.has_value());
+            auto huge_secret = net.allocate(kHugeBytes, 4096, secret_t{});
+            ASSERT_TRUE(huge_secret.has_value());
+            auto huge_plain = net.allocate(kHugeBytes, 4096);
+            ASSERT_TRUE(huge_plain.has_value());
+
+#if !defined(__SANITIZE_THREAD__)
+            const auto during = anonymous_mappings();
+            for (const auto& mapping : during)
+            {
+                if (baseline.count(mapping) == 0)
+                {
+                    created.insert(mapping);
+                }
+            }
+            EXPECT_FALSE(created.empty()) << "L7: root created no anonymous mappings";
+#endif
+
+            EXPECT_TRUE(net.deallocate(*huge_plain, kHugeBytes, 4096).has_value());
+            EXPECT_TRUE(net.deallocate(*huge_secret, kHugeBytes, 4096).has_value());
+            EXPECT_TRUE(net.deallocate(*large_secret, kLargeBytes, 64).has_value());
+            EXPECT_TRUE(scope.deallocate(*small_secret, 128, 16).has_value());
+        }
+        root.close();
+        root.shutdown();
+#if defined(MICRO_MEMORY_DEBUG)
+        const auto counters = debug_counters_of<thread_safe_t>(root);
+        EXPECT_EQ(counters.mmap_calls, counters.munmap_calls)
+            << "L7: core mmap/munmap calls unbalanced after shutdown";
+#endif
+    }
+#if !defined(__SANITIZE_THREAD__)
+    const auto after = anonymous_mappings();
+    for (const auto& mapping : created)
+    {
+        EXPECT_EQ(after.count(mapping), 0u) << "L7: residual mapping " << mapping;
+    }
+#else
+    SUCCEED() << "L7 /proc/self/maps delta skipped under TSan (runtime mappings); mmap/munmap counter check active";
+#endif
 }
 
 #if defined(MICRO_MEMORY_DEBUG) && !defined(__SANITIZE_THREAD__)

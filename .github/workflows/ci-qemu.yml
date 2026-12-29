@@ -31,13 +31,37 @@ jobs:
             apt-get update
             apt-get install -y --no-install-recommends cmake g++ ccache make git ca-certificates
           run: |
+            set -euo pipefail
+            SECONDS=0
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Debug \
               -DCMAKE_CXX_COMPILER=g++ \
               -DMICRO_BUILD_TESTS=ON \
-              -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
-            cmake --build build -j4
+              -DMICRO_MEMORY_DEBUG=ON 2>&1 | tee build.log
+            cmake --build build -j4 2>&1 | tee -a build.log
             ctest --test-dir build --output-on-failure -j32
+            max_tu=$(sed -n 's/^Elapsed time (seconds): \([0-9][0-9]*\.[0-9]*\).*/\1/p' build.log | sort -nr | head -n1 || true)
+            echo "slowest TU seconds: ${max_tu:-0}"
+            if [ -n "$max_tu" ] && [ "$(awk -v t="$max_tu" 'BEGIN { print (t > 900) ? 1 : 0 }')" = 1 ]; then
+              echo "single TU compile exceeded 900s"; exit 1
+            fi
+            if [ "$SECONDS" -gt 3600 ]; then
+              echo "build exceeded 3600s budget"; exit 1
+            fi
+            biggest_obj=$(find build -name '*.o' -not -path 'build/_deps/*' -printf '%s %p\n' | sort -nr | head -n1)
+            echo "largest object: $biggest_obj"
+            if [ "${biggest_obj%% *}" -gt $((64 * 1024 * 1024)) ]; then
+              echo "per-TU object exceeds 64 MiB"; exit 1
+            fi
+            biggest_bin=$(find build/tests -maxdepth 1 -type f -executable -printf '%s %p\n' | sort -nr | head -n1)
+            echo "largest test binary: $biggest_bin"
+            if [ "${biggest_bin%% *}" -gt $((64 * 1024 * 1024)) ]; then
+              echo "test binary exceeds 64 MiB"; exit 1
+            fi
+            cmake --install build
+            cmake -S tests/contract -B build-contract -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-contract -j4
+            ./build-contract/contract-check
 
   build-multiarch:
     name: build (Release, ${{ matrix.arch }})

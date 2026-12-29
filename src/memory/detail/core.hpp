@@ -44,6 +44,7 @@ inline constexpr std::size_t kMinInitialCapacity = 16;
 inline constexpr std::size_t kHotSlots = 16;
 inline constexpr std::size_t kHotCacheBytes = 8 << 10;
 inline constexpr std::size_t kHotAtomicSlots = 64;
+inline constexpr std::size_t kCacheLineBytes = 64;
 
 [[nodiscard]] inline auto needs_growth(std::size_t used, std::size_t capacity) noexcept -> bool
 {
@@ -179,6 +180,7 @@ struct chunk_t
     std::size_t want = 0;
     std::size_t range_index = kNoIndex;
     std::size_t bump_used = 0;
+    std::size_t in_use = 0; // bytes of map_len currently charged to bytes_in_use
     std::size_t bump_generation = 0;
     std::size_t hot_owner = kNoIndex;
     std::size_t bump_next = kNoIndex;
@@ -265,13 +267,11 @@ struct handler_rec_t
     void (*release)(segment_t&) noexcept = nullptr;
 };
 
+// Sorted, non-overlapping secret address range in the root's compact table.
 struct secret_range_t
 {
     std::uintptr_t begin = 0;
     std::uintptr_t end = 0;
-    std::size_t page_key = 0;
-    bool active = false;
-    bool tombstone = false;
 };
 
 struct owner_rec_t
@@ -328,13 +328,47 @@ struct core_handle_t;
 // in the root's mmap'd core_state_t (never relocated), so hot paths publish
 // with atomics while cold paths read them under the root lock. No thread ever
 // reads or writes another thread's stack core_handle_t hot fields.
-struct hot_owner_atomic_t
+struct alignas(kCacheLineBytes) hot_owner_atomic_t
 {
     std::atomic<std::size_t> live_bytes{0};
     std::atomic<std::size_t> pending_allocs{0};
     std::atomic<std::size_t> pending_deallocs{0};
     std::size_t reserved_bytes = 0; // root-lock only
 };
+
+#if defined(MICRO_MEMORY_DEBUG)
+// Core-owned instrumentation counters; no globals. Counts synchronization
+// acquisitions (mutex lock, spin test_and_set), mapping syscalls and
+// unoptimisable zeroing calls. Atomic so publishing before a lock or after
+// unlock is race-free. Publication stores to hot_owner_atomic_t are not
+// acquisitions.
+struct core_debug_counters_t
+{
+    std::size_t lock_acquisitions = 0;
+    std::size_t atomic_acquisitions = 0;
+    std::size_t bzero_calls = 0;
+    std::size_t mmap_calls = 0;
+    std::size_t munmap_calls = 0;
+};
+
+struct core_debug_counters_atomic_t
+{
+    std::atomic<std::size_t> lock_acquisitions{0};
+    std::atomic<std::size_t> atomic_acquisitions{0};
+    std::atomic<std::size_t> bzero_calls{0};
+    std::atomic<std::size_t> mmap_calls{0};
+    std::atomic<std::size_t> munmap_calls{0};
+
+    [[nodiscard]] auto snapshot() const noexcept -> core_debug_counters_t
+    {
+        return {.lock_acquisitions = lock_acquisitions.load(std::memory_order_relaxed),
+                .atomic_acquisitions = atomic_acquisitions.load(std::memory_order_relaxed),
+                .bzero_calls = bzero_calls.load(std::memory_order_relaxed),
+                .mmap_calls = mmap_calls.load(std::memory_order_relaxed),
+                .munmap_calls = munmap_calls.load(std::memory_order_relaxed)};
+    }
+};
+#endif
 
 struct core_state_t
 {
@@ -380,6 +414,9 @@ struct core_state_t
     std::size_t slab_count = 0;
     std::size_t allocations = 0;
     std::size_t deallocations = 0;
+#if defined(MICRO_MEMORY_DEBUG)
+    core_debug_counters_atomic_t debug_counters{};
+#endif
 };
 
 struct hot_alloc_t
@@ -424,6 +461,9 @@ struct core_handle_t
     core_owner_kind_t kind = core_owner_kind_t::root;
     bool closed = false;
     bool initialized = false;
+#if defined(MICRO_MEMORY_DEBUG)
+    core_debug_counters_t final_counters{};
+#endif
 };
 
 inline constexpr std::size_t kLockFreeOwnershipBudget = 64;
@@ -440,7 +480,7 @@ class spin_guard_t
   public:
     explicit spin_guard_t(core_state_t& state) noexcept
         : sync_(*std::launder(static_cast<sync_members<lock_free_t>*>(state.sync_storage))),
-          held_(acquire())
+          held_(acquire(state))
     {
     }
 
@@ -458,12 +498,18 @@ class spin_guard_t
     }
 
   private:
-    [[nodiscard]] auto acquire() noexcept -> bool
+    [[nodiscard]] auto acquire(core_state_t& state) noexcept -> bool
     {
         for (std::size_t attempt = 0; attempt < kLockFreeOwnershipBudget; ++attempt)
         {
+#if defined(MICRO_MEMORY_DEBUG)
+            state.debug_counters.atomic_acquisitions.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (!sync_.spin.test_and_set(std::memory_order_acquire))
             {
+#if defined(MICRO_MEMORY_DEBUG)
+                state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
+#endif
                 sync_.spin_owner.store(std::this_thread::get_id(), std::memory_order_release);
                 return true;
             }
@@ -498,6 +544,9 @@ inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> void*
     {
         return nullptr;
     }
+#if defined(MICRO_MEMORY_DEBUG)
+    state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
     state.metadata_bytes += length;
     return base;
 }
@@ -516,6 +565,9 @@ inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> 
     {
         return nullptr;
     }
+#if defined(MICRO_MEMORY_DEBUG)
+    state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
     state.bytes_mmap += length;
     return base;
 }
@@ -531,6 +583,9 @@ inline auto unmap_bytes(core_state_t& state, void* base, std::size_t length) noe
         std::abort();
     }
     (void)::munmap(base, length);
+#if defined(MICRO_MEMORY_DEBUG)
+    state.debug_counters.munmap_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
     state.metadata_bytes -= length;
 }
 
@@ -614,12 +669,15 @@ inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t n
     return true;
 }
 
-inline auto secure_zero(void* ptr, std::size_t length) noexcept -> void
+inline auto secure_zero(core_state_t& state, void* ptr, std::size_t length) noexcept -> void
 {
     if (ptr == nullptr || length == 0)
     {
         return;
     }
+#if defined(MICRO_MEMORY_DEBUG)
+    state.debug_counters.bzero_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
 #if defined(__GLIBC__)
     ::explicit_bzero(ptr, length);
 #else
@@ -674,15 +732,13 @@ auto core_scope_reset(core_handle_t& handle) noexcept -> std::expected<void, mem
 auto core_stats(const core_handle_t& handle) noexcept -> memory_stats_t;
 auto core_close(core_handle_t& handle) noexcept -> void;
 auto core_shutdown(core_handle_t& handle) noexcept -> void;
-auto core_set_budget(core_handle_t& handle, std::size_t bytes) noexcept -> void;
 auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool;
-auto core_is_equal(const core_handle_t& lhs, const core_handle_t& rhs) noexcept -> bool;
 auto core_check_parent_epoch(const core_handle_t& handle) noexcept -> bool;
+#if defined(MICRO_MEMORY_DEBUG)
+auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_counters_t;
+#endif
 
 auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void;
-auto core_large_pool_alloc(core_handle_t& handle, std::size_t bytes,
-                           std::size_t alignment) noexcept -> void*;
-auto core_large_pool_free(core_handle_t& handle, void* ptr) noexcept -> bool;
 auto core_register_secret_range(core_handle_t& handle, const void* begin,
                                 const void* end) noexcept -> void;
 auto core_unregister_secret_range(core_handle_t& handle, const void* begin,

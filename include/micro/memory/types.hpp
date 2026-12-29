@@ -15,7 +15,7 @@
 namespace micro::memory
 {
 
-inline constexpr std::size_t kChunkBytesExponent = 20;
+inline constexpr std::size_t kChunkBytesExponent = 21;
 inline constexpr std::size_t kSmallThresholdExponent = 12;
 inline constexpr std::size_t kMediumThresholdExponent = 16;
 inline constexpr std::size_t kLargePoolMaxExponent = 21;

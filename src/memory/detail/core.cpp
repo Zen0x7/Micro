@@ -77,6 +77,9 @@ class root_lock_t
         case sync_kind_t::thread_safe:
             mutex_ = &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))
                           ->mutex;
+#if defined(MICRO_MEMORY_DEBUG)
+            state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
+#endif
             mutex_->lock();
             break;
         case sync_kind_t::single_thread:
@@ -298,6 +301,10 @@ auto copy_name(std::array<char, kNameBytes>& dst, std::string_view src) noexcept
             debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), charged), 0);
             entry = hot_alloc_t{};
             handle.hot_live -= charged;
+            if (handle.hot_live == 0)
+            {
+                handle.hot_cursor = 0;
+            }
             handle.pending_deallocs += 1;
             if (handle.owner_index < kHotAtomicSlots)
             {
@@ -485,7 +492,7 @@ auto alloc_owner_index(core_state_t& state, std::size_t& out_index) noexcept -> 
     {
         state.owners.used = std::max(state.owners.used, index + 1);
         out_index = index;
-        return index < kHotAtomicSlots;
+        return true;
     }
     const std::size_t new_index = state.owners.used;
     if (!array_reserve<kInitialOwners>(state, state.owners, new_index + 1))
@@ -497,10 +504,8 @@ auto alloc_owner_index(core_state_t& state, std::size_t& out_index) noexcept -> 
     {
         return false;
     }
-    if (new_index >= kHotAtomicSlots)
-    {
-        return false;
-    }
+    // Owners beyond kHotAtomicSlots simply have no root-owned hot_atomics slot;
+    // their cold-path accounting remains exact.
     for (std::size_t cursor = state.owners.capacity; cursor-- > new_index + 1;)
     {
         (void)push_index(state.free_owners, cursor);
@@ -523,6 +528,10 @@ auto register_owner(core_state_t& state, core_handle_t& handle, const void* owne
         {
             checked_at(state.id_map, old_slot) = id_entry_t{};
             checked_at(state.id_map, old_slot).tombstone = true;
+            if (state.id_map.used != 0)
+            {
+                --state.id_map.used;
+            }
         }
     }
     checked_at(state.owners, handle.owner_index) =
@@ -1258,6 +1267,7 @@ auto slab_alloc(core_state_t& state, std::size_t pool_index,
     }
     slab.free_count -= 1;
     pool.free_slots -= 1;
+    checked_at(state.chunks, slab.chunk_index).in_use += slab.slot_bytes;
     state.bytes_cached -= slab.slot_bytes;
     state.bytes_in_use += slab.slot_bytes;
     if (slab.free_count == 0)
@@ -1301,7 +1311,7 @@ auto slab_free(core_state_t& state, std::size_t slab_index, void* ptr, std::size
     auto& pool = checked_at(state.pools, slab.pool_index);
     if (wipe)
     {
-        secure_zero(ptr, charged);
+        secure_zero(state, ptr, charged);
     }
     else
     {
@@ -1331,6 +1341,8 @@ auto slab_free(core_state_t& state, std::size_t slab_index, void* ptr, std::size
     slab.free_head = offset;
     slab.free_count += 1;
     pool.free_slots += 1;
+    auto& chunk = checked_at(state.chunks, slab.chunk_index);
+    chunk.in_use -= charged;
     state.bytes_in_use -= charged;
     state.bytes_cached += charged;
     if (slab.free_count == slab.slot_count)
@@ -1368,6 +1380,7 @@ auto segment_alloc(core_state_t& state, std::size_t want, bool secret,
         seg.next_free = kNoIndex;
         auto& chunk = checked_at(state.chunks, seg.chunk_index);
         chunk.free_segments -= 1;
+        chunk.in_use += want;
         state.bytes_cached -= want;
         state.bytes_in_use += want;
         return true;
@@ -1452,7 +1465,7 @@ auto segment_free(core_state_t& state, std::size_t seg_index,
     auto& seg = checked_at(state.segments, seg_index);
     if (release.wipe)
     {
-        secure_zero(seg.base, release.charged);
+        secure_zero(state, seg.base, release.charged);
     }
     else
     {
@@ -1468,10 +1481,11 @@ auto segment_free(core_state_t& state, std::size_t seg_index,
     seg.next_free = bucket.head;
     bucket.head = seg_index;
     bucket.count += 1;
-    state.bytes_in_use -= release.charged;
-    state.bytes_cached += release.charged;
     const std::size_t chunk_index = seg.chunk_index;
     auto& chunk = checked_at(state.chunks, chunk_index);
+    chunk.in_use -= release.charged;
+    state.bytes_in_use -= release.charged;
+    state.bytes_cached += release.charged;
     chunk.free_segments += 1;
     if (chunk.free_segments == chunk.segment_count)
     {
@@ -1542,6 +1556,7 @@ auto acquire_bump_chunk(core_state_t& state, std::size_t need) noexcept -> std::
         return false;
     }
     charge_owner_chain(handle, reserve, true, false);
+    chunk.in_use += reserve;
     state.bytes_cached -= reserve;
     state.bytes_in_use += reserve;
     chunk.hot_owner = handle.owner_index;
@@ -1564,6 +1579,7 @@ auto release_hot_cache(core_state_t& state, core_handle_t& handle) noexcept -> v
     const std::size_t chunk_index = handle.hot_chunk;
     checked_at(state.chunks, chunk_index).hot_owner = kNoIndex;
     charge_owner_chain(handle, handle.hot_reserved, false, false);
+    checked_at(state.chunks, chunk_index).in_use -= handle.hot_reserved;
     state.bytes_in_use -= handle.hot_reserved;
     state.bytes_cached += handle.hot_reserved;
     for (auto& entry : handle.hot_slots)
@@ -1783,6 +1799,7 @@ struct alloc_result_t
         }
         handle.bump_offset = offset + span;
         chunk.bump_used += span;
+        chunk.in_use += span;
         state.bytes_cached -= span;
         state.bytes_in_use += span;
         result.ptr = std::span<std::byte>(chunk.data, chunk.bytes).subspan(offset, span).data();
@@ -1830,6 +1847,7 @@ struct alloc_result_t
                 .alignment = state.page_size,
                 .pool_index = generic_pool,
                 .bump_used = span,
+                .in_use = span,
                 .bump_generation = handle.bump_generation,
                 .bump_next = handle.bump_chunk,
                 .origin = segment_origin_t::root_chunk,
@@ -1919,6 +1937,7 @@ struct dedicated_request_t
                 .bytes = length - offset,
                 .map_len = length,
                 .alignment = align,
+                .in_use = length,
                 .origin = segment_origin_t::dedicated_mmap,
                 .secret = request.secret,
                 .active = true};
@@ -1983,10 +2002,9 @@ auto release_resource(core_state_t& state, const record_t& rec, void* ptr, bool 
         break;
     case path_t::huge:
     {
-        auto& chunk = checked_at(state.chunks, rec.chunk_index);
         if (wipe)
         {
-            secure_zero(ptr, rec.charged);
+            secure_zero(state, ptr, rec.charged);
         }
         else
         {
@@ -1995,31 +2013,31 @@ auto release_resource(core_state_t& state, const record_t& rec, void* ptr, bool 
 #if defined(MICRO_MEMORY_DEBUG)
         side_table::register_canary(*state.root_handle, ptr, rec.charged, wipe ? 0 : rec.canary);
 #endif
+        checked_at(state.chunks, rec.chunk_index).in_use -= rec.charged;
         state.bytes_in_use -= rec.charged;
         state.bytes_cached += rec.charged;
-        if (chunk.secret)
-        {
-            side_table::unregister_secret_range(*state.root_handle, chunk.map_base,
-                                                byte_end(chunk.map_base, chunk.map_len));
-        }
         core_munmap(state, rec.chunk_index);
         break;
     }
     case path_t::bump:
+    {
         debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), rec.charged), rec.canary);
 #if defined(MICRO_MEMORY_DEBUG)
         side_table::register_canary(*state.root_handle, ptr, rec.charged, rec.canary);
 #endif
+        auto& bump_chunk = checked_at(state.chunks, rec.chunk_index);
+        bump_chunk.in_use -= rec.charged;
+        bump_chunk.bump_used -= rec.charged;
         state.bytes_in_use -= rec.charged;
         state.bytes_cached += rec.charged;
-        checked_at(state.chunks, rec.chunk_index).bump_used -= rec.charged;
         break;
+    }
     case path_t::handler:
     {
         auto& handler = checked_at(state.handlers, rec.handler_index);
         if (wipe)
         {
-            secure_zero(ptr, rec.charged);
+            secure_zero(state, ptr, rec.charged);
         }
         segment_t seg{.data = ptr,
                       .bytes = handler.bytes,
@@ -2303,11 +2321,24 @@ auto core_scope_reset_impl(core_handle_t& handle) noexcept -> std::expected<void
     }
     handle.hot_cursor = 0;
     handle.hot_live = 0;
+    const std::size_t retired_generation = handle.bump_generation;
     handle.bump_generation += 1;
     handle.bump_offset = 0;
     const std::size_t bump_charge = handle.bytes_in_use - handle.hot_reserved;
     if (bump_charge != 0)
     {
+        std::size_t cursor_chunk = handle.bump_chunk;
+        while (cursor_chunk != kNoIndex)
+        {
+            auto& chunk = checked_at(state.chunks, cursor_chunk);
+            const std::size_t next_chunk = chunk.bump_next;
+            if (chunk.bump_generation == retired_generation && chunk.bump_used != 0)
+            {
+                chunk.in_use -= chunk.bump_used;
+                chunk.bump_used = 0;
+            }
+            cursor_chunk = next_chunk;
+        }
         state.bytes_in_use -= bump_charge;
         state.bytes_cached += bump_charge;
         charge_owner_chain(handle, bump_charge, false, false);
@@ -2422,13 +2453,26 @@ auto shutdown_chunks(core_state_t& state, core_handle_t& handle) noexcept -> voi
         }
         if (chunk.secret)
         {
-            secure_zero(chunk.map_base, chunk.map_len);
+            secure_zero(state, chunk.map_base, chunk.map_len);
             side_table::unregister_secret_range(handle, chunk.map_base,
                                                 byte_end(chunk.map_base, chunk.map_len));
         }
         (void)::munmap(chunk.map_base, chunk.map_len);
+#if defined(MICRO_MEMORY_DEBUG)
+        state.debug_counters.munmap_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
+        // Every chunk tracks its in-use share of map_len explicitly; dedicated
+        // mmaps and bump chunks cannot underflow bytes_cached on shutdown.
+        const std::size_t in_use = chunk.in_use;
+        const std::size_t cached = chunk.map_len - in_use;
+        if (in_use > chunk.map_len || chunk.map_len > state.bytes_mmap ||
+            in_use > state.bytes_in_use || cached > state.bytes_cached)
+        {
+            std::abort();
+        }
         state.bytes_mmap -= chunk.map_len;
-        state.bytes_cached -= chunk.map_len;
+        state.bytes_in_use -= in_use;
+        state.bytes_cached -= cached;
         chunk = chunk_t{};
     }
 }
@@ -2449,7 +2493,7 @@ auto shutdown_handlers(core_state_t& state, core_handle_t& handle) noexcept -> v
                       .release = entry.release};
         if (entry.secret)
         {
-            secure_zero(entry.ptr, entry.bytes);
+            secure_zero(state, entry.ptr, entry.bytes);
             side_table::unregister_secret_range(handle, entry.ptr,
                                                 const_byte_end(entry.ptr, entry.bytes));
         }
@@ -2507,6 +2551,10 @@ auto core_shutdown_impl(core_handle_t& handle) noexcept -> void
         side_table::unregister_resource(handle, handle.id);
         release_root_arrays(state);
     }
+#if defined(MICRO_MEMORY_DEBUG)
+    state.debug_counters.munmap_calls.fetch_add(kTwo, std::memory_order_relaxed);
+    handle.final_counters = state.debug_counters.snapshot();
+#endif
     (void)::munmap(state.sync_storage, state.sync_bytes);
     (void)::munmap(static_cast<void*>(&state), state.root_mmap_bytes);
     handle.root = nullptr;
@@ -2545,6 +2593,7 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
         const std::size_t next = chunk.bump_next;
         if (chunk.bump_generation == handle.bump_generation && chunk.bump_used != 0)
         {
+            chunk.in_use -= chunk.bump_used;
             state.bytes_in_use -= chunk.bump_used;
             state.bytes_cached += chunk.bump_used;
             chunk.bump_used = 0;
@@ -2788,6 +2837,11 @@ template <memory_policy Policy>
         return std::unexpected(memory_error_t::exhausted);
     }
     auto& state = *::new (base) core_state_t{};
+#if defined(MICRO_MEMORY_DEBUG)
+    // Account for the two root mappings created before state existed; their
+    // munmaps are counted at shutdown.
+    state.debug_counters.mmap_calls.store(kTwo, std::memory_order_relaxed);
+#endif
     ::new (sync_base) sync_members<Policy>{};
     state.config = cfg;
     state.page_size = page;
@@ -3034,11 +3088,6 @@ auto core_shutdown(core_handle_t& handle) noexcept -> void
     core_shutdown_impl(handle);
 }
 
-auto core_set_budget(core_handle_t& handle, std::size_t bytes) noexcept -> void
-{
-    handle.budget = bytes;
-}
-
 auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool
 {
     if (handle.root == nullptr)
@@ -3049,10 +3098,12 @@ auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool
     return is_reconciled(*handle.root);
 }
 
-auto core_is_equal(const core_handle_t& lhs, const core_handle_t& rhs) noexcept -> bool
+#if defined(MICRO_MEMORY_DEBUG)
+auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_counters_t
 {
-    return lhs.id != nullptr && lhs.id == rhs.id;
+    return handle.root != nullptr ? handle.root->debug_counters.snapshot() : handle.final_counters;
 }
+#endif
 
 auto core_check_parent_epoch(const core_handle_t& handle) noexcept -> bool
 {
@@ -3081,47 +3132,18 @@ auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void
                                             byte_end(chunk.map_base, chunk.map_len));
     }
     (void)::munmap(chunk.map_base, chunk.map_len);
+#if defined(MICRO_MEMORY_DEBUG)
+    ++state.debug_counters.munmap_calls;
+#endif
+    if (chunk.map_len > state.bytes_mmap || chunk.map_len > state.bytes_cached)
+    {
+        std::abort();
+    }
     state.bytes_mmap -= chunk.map_len;
     state.bytes_cached -= chunk.map_len;
     state.chunk_count -= 1;
     chunk = chunk_t{};
     push_index_grow<kInitialChunks>(state, state.free_chunks, chunk_index);
-}
-
-auto core_large_pool_alloc(core_handle_t& handle, std::size_t bytes,
-                           std::size_t alignment) noexcept -> void*
-{
-    if (alignment > alignof(std::max_align_t) || bytes <= handle.root->config.medium_threshold ||
-        bytes > handle.root->config.large_pool_max)
-    {
-        return nullptr;
-    }
-    root_lock_t lock(*handle.root);
-    std::size_t seg_index = kNoIndex;
-    const std::size_t want = align_up(bytes, handle.root->page_size);
-    return segment_alloc(*handle.root, want, false, seg_index)
-               ? checked_at(handle.root->segments, seg_index).base
-               : nullptr;
-}
-
-auto core_large_pool_free(core_handle_t& handle, void* ptr) noexcept -> bool
-{
-    if (ptr == nullptr)
-    {
-        return false;
-    }
-    root_lock_t lock(*handle.root);
-    for (std::size_t idx = 0; idx < handle.root->segments.used; ++idx)
-    {
-        auto& seg = checked_at(handle.root->segments, idx);
-        if (seg.active && seg.in_use && seg.base == ptr)
-        {
-            segment_free(*handle.root, idx,
-                         segment_release_t{.charged = seg.bytes, .canary = 0, .wipe = false});
-            return true;
-        }
-    }
-    return false;
 }
 
 auto core_register_secret_range(core_handle_t& handle, const void* begin,
