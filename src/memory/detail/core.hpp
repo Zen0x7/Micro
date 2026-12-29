@@ -22,8 +22,8 @@
 #include <sys/mman.h>
 #include <thread>
 #include <type_traits>
-#include <utility>
 #include <unistd.h>
+#include <utility>
 
 namespace micro::memory::detail
 {
@@ -54,8 +54,7 @@ inline constexpr std::size_t kCacheLineBytes = 64;
 struct core_state_t;
 struct core_handle_t;
 
-template <class T>
-struct mmap_array_t
+template <class T> struct mmap_array_t
 {
     T* data = nullptr;
     std::size_t bytes = 0;
@@ -101,8 +100,8 @@ struct mmap_array_t
     return std::to_address(std::span<std::byte>(base, length).end());
 }
 
-[[nodiscard]] inline auto const_byte_end(const void* base, std::size_t length) noexcept
-    -> const void*
+[[nodiscard]] inline auto const_byte_end(const void* base, std::size_t length) noexcept -> const
+    void*
 {
     return std::to_address(
         std::span<const std::byte>(static_cast<const std::byte*>(base), length).end());
@@ -336,7 +335,7 @@ struct alignas(kCacheLineBytes) hot_owner_atomic_t
     std::size_t reserved_bytes = 0; // root-lock only
 };
 
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
 // Core-owned instrumentation counters; no globals. Counts synchronization
 // acquisitions (mutex lock, spin test_and_set), mapping syscalls and
 // unoptimisable zeroing calls. Atomic so publishing before a lock or after
@@ -414,7 +413,7 @@ struct core_state_t
     std::size_t slab_count = 0;
     std::size_t allocations = 0;
     std::size_t deallocations = 0;
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     core_debug_counters_atomic_t debug_counters{};
 #endif
 };
@@ -461,7 +460,7 @@ struct core_handle_t
     core_owner_kind_t kind = core_owner_kind_t::root;
     bool closed = false;
     bool initialized = false;
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     core_debug_counters_t final_counters{};
 #endif
 };
@@ -502,12 +501,12 @@ class spin_guard_t
     {
         for (std::size_t attempt = 0; attempt < kLockFreeOwnershipBudget; ++attempt)
         {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
             state.debug_counters.atomic_acquisitions.fetch_add(1, std::memory_order_relaxed);
 #endif
             if (!sync_.spin.test_and_set(std::memory_order_acquire))
             {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
                 state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
 #endif
                 sync_.spin_owner.store(std::this_thread::get_id(), std::memory_order_release);
@@ -538,13 +537,13 @@ inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> void*
     {
         return nullptr;
     }
-    void* base = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                        0);
+    void* base =
+        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED)
     {
         return nullptr;
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
     state.metadata_bytes += length;
@@ -559,13 +558,13 @@ inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> 
     {
         return nullptr;
     }
-    void* base = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                        0);
+    void* base =
+        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED)
     {
         return nullptr;
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
     state.bytes_mmap += length;
@@ -583,15 +582,15 @@ inline auto unmap_bytes(core_state_t& state, void* base, std::size_t length) noe
         std::abort();
     }
     (void)::munmap(base, length);
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     state.debug_counters.munmap_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
     state.metadata_bytes -= length;
 }
 
 template <std::size_t InitialCapacity, class T>
-inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array,
-                          std::size_t needed) noexcept -> bool
+inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+    -> bool
 {
     static_assert(std::is_trivially_copyable_v<T>);
     if (needed <= array.capacity)
@@ -675,10 +674,10 @@ inline auto secure_zero(core_state_t& state, void* ptr, std::size_t length) noex
     {
         return;
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     state.debug_counters.bzero_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
-#if defined(__GLIBC__)
+#ifdef __GLIBC__
     ::explicit_bzero(ptr, length);
 #else
     volatile auto* target = static_cast<volatile unsigned char*>(ptr);
@@ -692,7 +691,7 @@ inline auto secure_zero(core_state_t& state, void* ptr, std::size_t length) noex
 
 inline auto debug_poison(std::span<std::byte> region, std::size_t canary) noexcept -> void
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     const std::size_t width = sizeof(std::size_t);
     const std::size_t count = region.size() < width ? region.size() : width;
     if (count == 0)
@@ -734,13 +733,13 @@ auto core_close(core_handle_t& handle) noexcept -> void;
 auto core_shutdown(core_handle_t& handle) noexcept -> void;
 auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool;
 auto core_check_parent_epoch(const core_handle_t& handle) noexcept -> bool;
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
 auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_counters_t;
 #endif
 
 auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void;
-auto core_register_secret_range(core_handle_t& handle, const void* begin,
-                                const void* end) noexcept -> void;
+auto core_register_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void;
 auto core_unregister_secret_range(core_handle_t& handle, const void* begin,
                                   const void* end) noexcept -> void;
 auto core_is_secret_address(const core_handle_t& handle, const void* ptr) noexcept -> bool;

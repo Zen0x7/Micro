@@ -20,8 +20,7 @@ namespace
 
 inline constexpr std::size_t kRegionBlockSlots = 16;
 
-template <class Storage>
-auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
+template <class Storage> auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
 {
     static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
                   detail::storage_bytes);
@@ -42,14 +41,12 @@ auto core_handle_ptr(const Storage& storage) noexcept -> const detail::core_hand
     return reinterpret_cast<const detail::core_handle_t*>(detail::addr_ptr(aligned));
 }
 
-template <class Storage>
-auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *std::construct_at(core_handle_ptr(storage));
 }
 
-template <class Storage>
-auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *std::launder(core_handle_ptr(storage));
 }
@@ -116,7 +113,8 @@ template <> class region_guard_t<lock_free_t>
 template <> class region_guard_t<thread_safe_t>
 {
   public:
-    explicit region_guard_t(detail::sync_members<thread_safe_t>& sync) noexcept : mutex_(&sync.mutex)
+    explicit region_guard_t(detail::sync_members<thread_safe_t>& sync) noexcept
+        : mutex_(&sync.mutex)
     {
         mutex_->lock();
     }
@@ -137,7 +135,9 @@ template <> class region_guard_t<thread_safe_t>
 
 } // namespace
 
-template <class Policy> process_memory_t<Policy>::process_memory_t(memory_config_t cfg) noexcept
+template <class Policy>
+process_memory_t<Policy>::process_memory_t(memory_config_t cfg) noexcept
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<process_memory_t>())
 {
     auto& handle = init_core_handle(storage_);
     if (!detail::core_init<Policy>(handle, cfg, &handle, std::string_view{}, 0,
@@ -162,8 +162,8 @@ auto process_memory_t<Policy>::make_region_block() noexcept -> region_block_t*
     constexpr std::size_t kStride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
     constexpr std::size_t kMapBytes = kSlotsOffset + (kRegionBlockSlots * kStride);
 
-    void* base = ::mmap(nullptr, kMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                        0);
+    void* base =
+        ::mmap(nullptr, kMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED)
     {
         return nullptr;
@@ -251,6 +251,14 @@ template <class Policy> auto process_memory_t<Policy>::stats() const noexcept ->
     return detail::core_stats(core_handle_of(storage_));
 }
 
+#ifdef MICRO_MEMORY_DEBUG
+template <class Policy>
+auto process_memory_t<Policy>::debug_counters() const noexcept -> detail::core_debug_counters_t
+{
+    return detail::core_debug_counters(core_handle_of(storage_));
+}
+#endif
+
 template <class Policy>
 auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void*, memory_error_t>
@@ -273,35 +281,6 @@ auto process_memory_t<Policy>::deallocate(void* ptr, std::size_t bytes,
     -> std::expected<void, memory_error_t>
 {
     return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
-}
-
-template <class Policy>
-auto process_memory_t<Policy>::do_allocate(std::size_t bytes, std::size_t alignment) -> void*
-{
-    const auto result = allocate(bytes, alignment);
-    if (!result)
-    {
-        std::abort();
-    }
-    return *result;
-}
-
-template <class Policy>
-auto process_memory_t<Policy>::do_deallocate(void* ptr, std::size_t bytes,
-                                             std::size_t alignment) -> void
-{
-    const auto result = deallocate(ptr, bytes, alignment);
-    if (!result)
-    {
-        std::abort();
-    }
-}
-
-template <class Policy>
-auto process_memory_t<Policy>::do_is_equal(const std::pmr::memory_resource& other) const noexcept
-    -> bool
-{
-    return this == &other;
 }
 
 template class process_memory_t<single_thread_t>;

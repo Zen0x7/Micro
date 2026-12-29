@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <expected>
 #include <memory_resource>
+#include <micro/memory/detail/pmr_base.hpp>
 #include <micro/memory/detail/storage.hpp>
 #include <micro/memory/types.hpp>
 
@@ -14,7 +15,7 @@ namespace micro::memory
 
 template <class Policy> class thread_memory_t;
 
-template <class Policy = single_thread_t> class scoped_memory_t : public std::pmr::memory_resource
+template <class Policy = single_thread_t> class scoped_memory_t : public detail::pmr_resource_base
 {
     static_assert(memory_policy<Policy>);
 
@@ -28,21 +29,18 @@ template <class Policy = single_thread_t> class scoped_memory_t : public std::pm
     auto operator=(scoped_memory_t&&) -> scoped_memory_t& = delete;
 
     [[nodiscard]] auto stats() const noexcept -> memory_stats_t;
+#ifdef MICRO_MEMORY_DEBUG
+    [[nodiscard]] auto debug_counters() const noexcept -> detail::core_debug_counters_t;
+#endif
     auto reset() noexcept -> std::expected<void, memory_error_t>;
 
     using std::pmr::memory_resource::allocate;
-    auto allocate(std::size_t bytes,
-                  std::size_t alignment) noexcept -> std::expected<void*, memory_error_t>;
+    auto allocate(std::size_t bytes, std::size_t alignment) noexcept
+        -> std::expected<void*, memory_error_t>;
     auto allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
         -> std::expected<void*, memory_error_t>;
-    auto deallocate(void* ptr, std::size_t bytes,
-                    std::size_t alignment) noexcept -> std::expected<void, memory_error_t>;
-
-  protected:
-    auto do_allocate(std::size_t bytes, std::size_t alignment) -> void* override;
-    auto do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) -> void override;
-    [[nodiscard]] auto do_is_equal(const std::pmr::memory_resource& other) const noexcept
-        -> bool override;
+    auto deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+        -> std::expected<void, memory_error_t>;
 
   private:
     template <class> friend class thread_memory_t;

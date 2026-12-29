@@ -16,8 +16,7 @@ namespace micro::memory
 namespace
 {
 
-template <class Storage>
-auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
+template <class Storage> auto core_handle_ptr(Storage& storage) noexcept -> detail::core_handle_t*
 {
     static_assert(sizeof(detail::core_handle_t) + alignof(detail::core_handle_t) - 1 <=
                   detail::storage_bytes);
@@ -38,14 +37,12 @@ auto core_handle_ptr(const Storage& storage) noexcept -> const detail::core_hand
     return reinterpret_cast<const detail::core_handle_t*>(detail::addr_ptr(aligned));
 }
 
-template <class Storage>
-auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *std::construct_at(core_handle_ptr(storage));
 }
 
-template <class Storage>
-auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *std::launder(core_handle_ptr(storage));
 }
@@ -61,6 +58,7 @@ auto core_handle_of(const Storage& storage) noexcept -> const detail::core_handl
 template <class Policy>
 region_t<Policy>::region_t(process_memory_t<Policy>& parent, std::string_view name,
                            budget_t budget) noexcept
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<region_t>())
 {
     auto& handle = init_core_handle(storage_);
     auto& parent_handle = core_handle_of(parent.storage_);
@@ -98,6 +96,14 @@ template <class Policy> auto region_t<Policy>::stats() const noexcept -> memory_
     return detail::core_stats(core_handle_of(storage_));
 }
 
+#ifdef MICRO_MEMORY_DEBUG
+template <class Policy>
+auto region_t<Policy>::debug_counters() const noexcept -> detail::core_debug_counters_t
+{
+    return detail::core_debug_counters(core_handle_of(storage_));
+}
+#endif
+
 template <class Policy>
 auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void*, memory_error_t>
@@ -106,8 +112,8 @@ auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexce
 }
 
 template <class Policy>
-auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
-                                secret_t secret) noexcept -> std::expected<void*, memory_error_t>
+auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
+    -> std::expected<void*, memory_error_t>
 {
     (void)secret;
     return detail::core_allocate(core_handle_of(storage_), bytes, alignment, true);
@@ -120,53 +126,26 @@ auto region_t<Policy>::deallocate(void* ptr, std::size_t bytes, std::size_t alig
     return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
 }
 
-template <class Policy>
-auto region_t<Policy>::do_allocate(std::size_t bytes, std::size_t alignment) -> void*
-{
-    const auto result = allocate(bytes, alignment);
-    if (!result)
-    {
-        std::abort();
-    }
-    return *result;
-}
-
-template <class Policy>
-auto region_t<Policy>::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) -> void
-{
-    const auto result = deallocate(ptr, bytes, alignment);
-    if (!result)
-    {
-        std::abort();
-    }
-}
-
-template <class Policy>
-auto region_t<Policy>::do_is_equal(const std::pmr::memory_resource& other) const noexcept -> bool
-{
-    return this == &other;
-}
-
 template class region_t<single_thread_t>;
 template class region_t<lock_free_t>;
 template class region_t<thread_safe_t>;
 
-template auto
-region_t<single_thread_t>::thread<single_thread_t>() noexcept -> thread_memory_t<single_thread_t>;
-template auto
-region_t<single_thread_t>::thread<lock_free_t>() noexcept -> thread_memory_t<lock_free_t>;
-template auto
-region_t<single_thread_t>::thread<thread_safe_t>() noexcept -> thread_memory_t<thread_safe_t>;
-template auto
-region_t<lock_free_t>::thread<single_thread_t>() noexcept -> thread_memory_t<single_thread_t>;
+template auto region_t<single_thread_t>::thread<single_thread_t>() noexcept
+    -> thread_memory_t<single_thread_t>;
+template auto region_t<single_thread_t>::thread<lock_free_t>() noexcept
+    -> thread_memory_t<lock_free_t>;
+template auto region_t<single_thread_t>::thread<thread_safe_t>() noexcept
+    -> thread_memory_t<thread_safe_t>;
+template auto region_t<lock_free_t>::thread<single_thread_t>() noexcept
+    -> thread_memory_t<single_thread_t>;
 template auto region_t<lock_free_t>::thread<lock_free_t>() noexcept -> thread_memory_t<lock_free_t>;
-template auto
-region_t<lock_free_t>::thread<thread_safe_t>() noexcept -> thread_memory_t<thread_safe_t>;
-template auto
-region_t<thread_safe_t>::thread<single_thread_t>() noexcept -> thread_memory_t<single_thread_t>;
-template auto
-region_t<thread_safe_t>::thread<lock_free_t>() noexcept -> thread_memory_t<lock_free_t>;
-template auto
-region_t<thread_safe_t>::thread<thread_safe_t>() noexcept -> thread_memory_t<thread_safe_t>;
+template auto region_t<lock_free_t>::thread<thread_safe_t>() noexcept
+    -> thread_memory_t<thread_safe_t>;
+template auto region_t<thread_safe_t>::thread<single_thread_t>() noexcept
+    -> thread_memory_t<single_thread_t>;
+template auto region_t<thread_safe_t>::thread<lock_free_t>() noexcept
+    -> thread_memory_t<lock_free_t>;
+template auto region_t<thread_safe_t>::thread<thread_safe_t>() noexcept
+    -> thread_memory_t<thread_safe_t>;
 
 } // namespace micro::memory

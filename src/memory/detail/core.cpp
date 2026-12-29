@@ -12,8 +12,8 @@
 #include <functional>
 #include <limits>
 #include <micro/memory/detail/side_table.hpp>
-#include <optional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <sys/mman.h>
 #include <thread>
@@ -75,9 +75,9 @@ class root_lock_t
             spin_.emplace(state);
             break;
         case sync_kind_t::thread_safe:
-            mutex_ = &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))
-                          ->mutex;
-#if defined(MICRO_MEMORY_DEBUG)
+            mutex_ =
+                &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))->mutex;
+#ifdef MICRO_MEMORY_DEBUG
             state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
 #endif
             mutex_->lock();
@@ -169,7 +169,7 @@ auto check_owner_lists(const core_state_t& state) noexcept -> bool
 
 auto debug_reconcile(const core_handle_t& handle) noexcept -> void
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (handle.root == nullptr)
     {
         return;
@@ -232,7 +232,8 @@ auto copy_name(std::array<char, kNameBytes>& dst, std::string_view src) noexcept
 [[nodiscard]] auto hot_atomic(core_state_t& state, std::size_t owner_index) noexcept
     -> hot_owner_atomic_t&
 {
-    return std::span<hot_owner_atomic_t>(state.hot_atomics.data(), state.hot_atomics.size())[owner_index];
+    return std::span<hot_owner_atomic_t>(state.hot_atomics.data(),
+                                         state.hot_atomics.size())[owner_index];
 }
 
 // Hot-path primitives: cursor, slot table and counters are private to the
@@ -270,9 +271,8 @@ auto copy_name(std::array<char, kNameBytes>& dst, std::string_view src) noexcept
     {
         return nullptr;
     }
-    void* ptr = std::span<std::byte>(handle.hot_data, handle.hot_capacity)
-                    .subspan(offset, span)
-                    .data();
+    void* ptr =
+        std::span<std::byte>(handle.hot_data, handle.hot_capacity).subspan(offset, span).data();
     slots[slot] = hot_alloc_t{.ptr = ptr, .charged = span, .active = true};
     handle.hot_cursor = offset + span;
     handle.hot_live += span;
@@ -286,8 +286,8 @@ auto copy_name(std::array<char, kNameBytes>& dst, std::string_view src) noexcept
     return ptr;
 }
 
-[[nodiscard]] auto hot_deallocate(core_state_t& state, core_handle_t& handle,
-                                  void* ptr) noexcept -> bool
+[[nodiscard]] auto hot_deallocate(core_state_t& state, core_handle_t& handle, void* ptr) noexcept
+    -> bool
 {
     if (handle.hot_data == nullptr || ptr == nullptr)
     {
@@ -418,8 +418,8 @@ auto charge_owner_chain(core_handle_t& handle, std::size_t delta, bool increase,
     return state.config.max_rss_bytes > resident ? state.config.max_rss_bytes - resident : 0;
 }
 
-[[nodiscard]] auto check_budgets(const core_handle_t& handle,
-                                 std::size_t estimate) noexcept -> std::expected<void, memory_error_t>
+[[nodiscard]] auto check_budgets(const core_handle_t& handle, std::size_t estimate) noexcept
+    -> std::expected<void, memory_error_t>
 {
     for (const core_handle_t* cursor = &handle; cursor != nullptr; cursor = cursor->parent)
     {
@@ -480,8 +480,8 @@ auto insert_id_entry(mmap_array_t<id_entry_t>& table, const id_entry_t& entry) n
 
 auto rehash_ids(core_state_t& state) noexcept -> bool
 {
-    const std::size_t grown = state.id_map.capacity == 0 ? kInitialIdMap
-                                                         : state.id_map.capacity * kTwo;
+    const std::size_t grown =
+        state.id_map.capacity == 0 ? kInitialIdMap : state.id_map.capacity * kTwo;
     return grow_hash(state, state.id_map, grown, insert_id_entry);
 }
 
@@ -514,7 +514,8 @@ auto alloc_owner_index(core_state_t& state, std::size_t& out_index) noexcept -> 
     return true;
 }
 
-auto register_owner(core_state_t& state, core_handle_t& handle, const void* owner_id) noexcept -> bool
+auto register_owner(core_state_t& state, core_handle_t& handle, const void* owner_id) noexcept
+    -> bool
 {
     if (needs_growth(state.id_map.used, state.id_map.capacity) && !rehash_ids(state))
     {
@@ -610,12 +611,11 @@ auto alloc_segment_index(core_state_t& state, std::size_t& out_index) noexcept -
     return pop_index(state.free_segments, out_index);
 }
 
-[[nodiscard]] auto find_bucket(core_state_t& state, std::size_t want,
-                               bool secret) noexcept -> std::size_t
+[[nodiscard]] auto find_bucket(core_state_t& state, std::size_t want, bool secret) noexcept
+    -> std::size_t
 {
-    const std::size_t key =
-        hash_word(static_cast<std::uintptr_t>(want ^ (secret ? static_cast<std::size_t>(kHashMixOne)
-                                                            : 0)));
+    const std::size_t key = hash_word(
+        static_cast<std::uintptr_t>(want ^ (secret ? static_cast<std::size_t>(kHashMixOne) : 0)));
     const std::size_t mask = state.large_buckets.capacity - 1;
     std::size_t slot = key & mask;
     for (std::size_t step = 0; step < state.large_buckets.capacity; ++step)
@@ -634,13 +634,11 @@ auto alloc_segment_index(core_state_t& state, std::size_t& out_index) noexcept -
     return kNoIndex;
 }
 
-auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table,
-                         const large_bucket_t& entry) noexcept -> void
+auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket_t& entry) noexcept
+    -> void
 {
-    const std::size_t key =
-        hash_word(static_cast<std::uintptr_t>(entry.want ^
-                                              (entry.secret ? static_cast<std::size_t>(kHashMixOne)
-                                                            : 0)));
+    const std::size_t key = hash_word(static_cast<std::uintptr_t>(
+        entry.want ^ (entry.secret ? static_cast<std::size_t>(kHashMixOne) : 0)));
     const std::size_t mask = table.capacity - 1;
     std::size_t slot = key & mask;
     for (std::size_t step = 0; step < table.capacity; ++step)
@@ -666,11 +664,12 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table,
     }
     if (needs_growth(state.large_buckets.used + 1, state.large_buckets.capacity))
     {
-        const std::size_t grown = state.large_buckets.capacity == 0 ? kInitialBuckets
-                                                                   : state.large_buckets.capacity * kTwo;
-        auto insert_fn = [](mmap_array_t<large_bucket_t>& table, const large_bucket_t& entry) {
-            insert_bucket_entry(table, entry);
-        };
+        const std::size_t grown = state.large_buckets.capacity == 0
+                                      ? kInitialBuckets
+                                      : state.large_buckets.capacity * kTwo;
+        auto insert_fn = [](mmap_array_t<large_bucket_t>& table,
+                            const large_bucket_t& entry) -> void
+        { insert_bucket_entry(table, entry); };
         if (!grow_hash(state, state.large_buckets, grown, insert_fn))
         {
             return kNoIndex;
@@ -742,26 +741,23 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table,
 
 auto rehash_records(core_state_t& state) noexcept -> bool
 {
-    const std::size_t grown = state.records.capacity == 0 ? kInitialRecords
-                                                          : state.records.capacity * kTwo;
+    const std::size_t grown =
+        state.records.capacity == 0 ? kInitialRecords : state.records.capacity * kTwo;
     const std::size_t length = grown * sizeof(record_t);
     void* fresh = map_bytes(state, length);
     if (fresh == nullptr)
     {
         return false;
     }
-    mmap_array_t<record_t> fresh_table{.data = static_cast<record_t*>(fresh),
-                                       .bytes = length,
-                                       .capacity = grown,
-                                       .used = 0};
+    mmap_array_t<record_t> fresh_table{
+        .data = static_cast<record_t*>(fresh), .bytes = length, .capacity = grown, .used = 0};
     for (auto& slot : std::span<record_t>(fresh_table.data, grown))
     {
         slot = record_t{};
     }
     mmap_array_t<std::size_t> remap{};
     const std::size_t old_capacity = state.records.capacity;
-    if (old_capacity != 0 &&
-        !array_reserve<kInitialRecords>(state, remap, old_capacity))
+    if (old_capacity != 0 && !array_reserve<kInitialRecords>(state, remap, old_capacity))
     {
         unmap_bytes(state, fresh, length);
         return false;
@@ -778,9 +774,8 @@ auto rehash_records(core_state_t& state) noexcept -> bool
             checked_at(remap, idx) = insert_record_into(state, fresh_table, entry);
         }
     }
-    auto translate = [&](std::size_t old_slot) -> std::size_t {
-        return old_slot == kNoIndex ? kNoIndex : checked_at(remap, old_slot);
-    };
+    auto translate = [&](std::size_t old_slot) -> std::size_t
+    { return old_slot == kNoIndex ? kNoIndex : checked_at(remap, old_slot); };
     for (std::size_t idx = 0; idx < grown; ++idx)
     {
         auto& entry = checked_at(fresh_table, idx);
@@ -855,8 +850,8 @@ auto unlink_owner_record(core_state_t& state, std::size_t rec_slot) noexcept -> 
     rec.next_owner = kNoIndex;
 }
 
-auto link_secret_record(core_state_t& state, core_handle_t& handle,
-                        std::size_t rec_slot) noexcept -> void
+auto link_secret_record(core_state_t& state, core_handle_t& handle, std::size_t rec_slot) noexcept
+    -> void
 {
     auto& rec = checked_at(state.records, rec_slot);
     rec.prev_secret = kNoIndex;
@@ -868,8 +863,8 @@ auto link_secret_record(core_state_t& state, core_handle_t& handle,
     handle.secret_head = rec_slot;
 }
 
-auto unlink_secret_record(core_state_t& state, core_handle_t& handle,
-                          std::size_t rec_slot) noexcept -> void
+auto unlink_secret_record(core_state_t& state, core_handle_t& handle, std::size_t rec_slot) noexcept
+    -> void
 {
     auto& rec = checked_at(state.records, rec_slot);
     if (rec.prev_secret != kNoIndex)
@@ -992,7 +987,8 @@ auto carve_class_chunk(core_state_t& state, std::size_t chunk_index, std::size_t
     auto& pool = checked_at(state.pools, pool_index);
     const std::size_t class_bytes = pool.class_bytes;
     const std::size_t page = state.page_size;
-    std::size_t slab_slots = align_up(class_bytes * state.config.slabs_per_class, page) / class_bytes;
+    std::size_t slab_slots =
+        align_up(class_bytes * state.config.slabs_per_class, page) / class_bytes;
     if (slab_slots == 0)
     {
         slab_slots = 1;
@@ -1016,20 +1012,19 @@ auto carve_class_chunk(core_state_t& state, std::size_t chunk_index, std::size_t
             return false;
         }
         auto& slab = checked_at(state.slabs, slab_index);
-        slab = slab_t{.data = byte_slice(chunk.data, chunk.bytes, (slab_num * slab_bytes),
-                                         slab_bytes)
-                                  .data(),
-                      .bytes = slab_bytes,
-                      .slot_bytes = class_bytes,
-                      .slot_count = slab_slots,
-                      .free_count = slab_slots,
-                      .free_head = 0,
-                      .class_index = class_index,
-                      .pool_index = pool_index,
-                      .chunk_index = chunk_index,
-                      .chunk_next = chunk.slab_head,
-                      .secret = pool.secret,
-                      .active = true};
+        slab = slab_t{
+            .data = byte_slice(chunk.data, chunk.bytes, (slab_num * slab_bytes), slab_bytes).data(),
+            .bytes = slab_bytes,
+            .slot_bytes = class_bytes,
+            .slot_count = slab_slots,
+            .free_count = slab_slots,
+            .free_head = 0,
+            .class_index = class_index,
+            .pool_index = pool_index,
+            .chunk_index = chunk_index,
+            .chunk_next = chunk.slab_head,
+            .secret = pool.secret,
+            .active = true};
         chunk.slab_head = slab_index;
         chunk.slab_count += 1;
         chunk.empty_slabs += 1;
@@ -1043,7 +1038,7 @@ auto carve_class_chunk(core_state_t& state, std::size_t chunk_index, std::size_t
             {
                 if (state.secret_slots.used >= state.secret_slots.capacity &&
                     !array_reserve<kInitialSecretSlots>(state, state.secret_slots,
-                                                 state.secret_slots.used + 1))
+                                                        state.secret_slots.used + 1))
                 {
                     return false;
                 }
@@ -1054,12 +1049,14 @@ auto carve_class_chunk(core_state_t& state, std::size_t chunk_index, std::size_t
             else if (slot_num + 1 < slab_slots)
             {
                 const std::size_t next_offset = (slot_num + 1) * class_bytes;
-                auto slot_span = std::span<std::byte>(slab.data, slab.bytes).subspan(offset, class_bytes);
+                auto slot_span =
+                    std::span<std::byte>(slab.data, slab.bytes).subspan(offset, class_bytes);
                 std::memcpy(slot_span.data(), &next_offset, kWordBytes);
             }
             else
             {
-                auto slot_span = std::span<std::byte>(slab.data, slab.bytes).subspan(offset, class_bytes);
+                auto slot_span =
+                    std::span<std::byte>(slab.data, slab.bytes).subspan(offset, class_bytes);
                 std::memcpy(slot_span.data(), &kNoOffset, kWordBytes);
             }
         }
@@ -1101,13 +1098,13 @@ auto carve_large_chunk(core_state_t& state, std::size_t chunk_index,
             return false;
         }
         auto& seg = checked_at(state.segments, seg_index);
-        seg = large_seg_t{.base = byte_slice(chunk.data, chunk.bytes,
-                                             (seg_num * request.want), request.want)
-                                      .data(),
-                          .bytes = request.want,
-                          .chunk_index = chunk_index,
-                          .next_free = bucket.head,
-                          .secret = request.secret};
+        seg = large_seg_t{
+            .base =
+                byte_slice(chunk.data, chunk.bytes, (seg_num * request.want), request.want).data(),
+            .bytes = request.want,
+            .chunk_index = chunk_index,
+            .next_free = bucket.head,
+            .secret = request.secret};
         bucket.head = seg_index;
         bucket.count += 1;
     }
@@ -1150,7 +1147,8 @@ auto acquire_chunk(core_state_t& state, const chunk_acquire_request_t& request) 
     size = std::max(size, request.minimum_bytes);
     if (size > state.config.max_rss_bytes - resident)
     {
-        if (align_up(request.minimum_bytes, state.page_size) > state.config.max_rss_bytes - resident)
+        if (align_up(request.minimum_bytes, state.page_size) >
+            state.config.max_rss_bytes - resident)
         {
             return kNoIndex;
         }
@@ -1170,26 +1168,25 @@ auto acquire_chunk(core_state_t& state, const chunk_acquire_request_t& request) 
     }
     state.bytes_cached += length;
     auto* bytes = static_cast<std::byte*>(base);
-    checked_at(state.chunks, chunk_index) =
-        chunk_t{.data = bytes,
-                .map_base = bytes,
-                .bytes = length,
-                .map_len = length,
-                .alignment = state.page_size,
-                .pool_index = request.pool_index,
-                .origin = segment_origin_t::root_chunk,
-                .active = true};
+    checked_at(state.chunks, chunk_index) = chunk_t{.data = bytes,
+                                                    .map_base = bytes,
+                                                    .bytes = length,
+                                                    .map_len = length,
+                                                    .alignment = state.page_size,
+                                                    .pool_index = request.pool_index,
+                                                    .origin = segment_origin_t::root_chunk,
+                                                    .active = true};
     state.chunk_count += 1;
     const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 1;
-    const std::size_t grown_limit = state.config.chunk_bytes >
-                                            std::numeric_limits<std::size_t>::max() / factor
-                                        ? std::numeric_limits<std::size_t>::max()
-                                        : state.config.chunk_bytes * factor;
+    const std::size_t grown_limit =
+        state.config.chunk_bytes > std::numeric_limits<std::size_t>::max() / factor
+            ? std::numeric_limits<std::size_t>::max()
+            : state.config.chunk_bytes * factor;
     const std::size_t cap = std::min(grown_limit, state.config.max_rss_bytes / kChunkBudgetSlots);
-    const std::size_t doubled = state.next_chunk_bytes >
-                                        std::numeric_limits<std::size_t>::max() / factor
-                                    ? std::numeric_limits<std::size_t>::max()
-                                    : state.next_chunk_bytes * factor;
+    const std::size_t doubled =
+        state.next_chunk_bytes > std::numeric_limits<std::size_t>::max() / factor
+            ? std::numeric_limits<std::size_t>::max()
+            : state.next_chunk_bytes * factor;
     const std::size_t grown = std::min(doubled, cap);
     state.next_chunk_bytes = std::max(state.config.chunk_bytes, grown);
     update_peak(state);
@@ -1220,16 +1217,16 @@ auto release_chunk(core_state_t& state, std::size_t chunk_index) noexcept -> voi
     core_munmap(state, chunk_index);
 }
 
-auto slab_alloc(core_state_t& state, std::size_t pool_index,
-                std::size_t& out_offset) noexcept -> std::size_t
+auto slab_alloc(core_state_t& state, std::size_t pool_index, std::size_t& out_offset) noexcept
+    -> std::size_t
 {
     auto& pool = checked_at(state.pools, pool_index);
     if (pool.active_head == kNoIndex)
     {
-        const std::size_t chunk_index =
-            acquire_chunk(state, chunk_acquire_request_t{
-                                     .pool_index = pool_index,
-                                     .minimum_bytes = align_up(pool.class_bytes, state.page_size)});
+        const std::size_t chunk_index = acquire_chunk(
+            state,
+            chunk_acquire_request_t{.pool_index = pool_index,
+                                    .minimum_bytes = align_up(pool.class_bytes, state.page_size)});
         if (chunk_index == kNoIndex || !carve_class_chunk(state, chunk_index, pool_index, 0))
         {
             return kNoIndex;
@@ -1244,8 +1241,7 @@ auto slab_alloc(core_state_t& state, std::size_t pool_index,
         {
             state.secret_slots.used -= 1;
             const auto entry = checked_at(state.secret_slots, state.secret_slots.used);
-            if (checked_at(state.slabs, entry.slab_index).active &&
-                entry.slab_index == slab_index)
+            if (checked_at(state.slabs, entry.slab_index).active && entry.slab_index == slab_index)
             {
                 out_offset = entry.offset;
                 found = true;
@@ -1317,7 +1313,7 @@ auto slab_free(core_state_t& state, std::size_t slab_index, void* ptr, std::size
     {
         debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), charged), canary);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     side_table::register_canary(*state.root_handle, ptr, charged, wipe ? 0 : canary);
 #endif
     const auto offset = static_cast<std::size_t>(ptr_addr(ptr) - ptr_addr(slab.data));
@@ -1325,7 +1321,7 @@ auto slab_free(core_state_t& state, std::size_t slab_index, void* ptr, std::size
     {
         if (state.secret_slots.used >= state.secret_slots.capacity &&
             !array_reserve<kInitialSecretSlots>(state, state.secret_slots,
-                                               state.secret_slots.used + 1))
+                                                state.secret_slots.used + 1))
         {
             std::abort();
         }
@@ -1393,17 +1389,15 @@ auto segment_alloc(core_state_t& state, std::size_t want, bool secret,
     const std::size_t chunk_size =
         std::min(std::max(state.config.chunk_bytes, want), state.config.max_rss_bytes - resident);
     const std::size_t generic_pool = state.pools.used - 1;
-    const std::size_t chunk_index =
-        acquire_chunk(state, chunk_acquire_request_t{.pool_index = generic_pool,
-                                                     .minimum_bytes = chunk_size});
+    const std::size_t chunk_index = acquire_chunk(
+        state, chunk_acquire_request_t{.pool_index = generic_pool, .minimum_bytes = chunk_size});
     if (chunk_index == kNoIndex)
     {
         return false;
     }
-    if (!carve_large_chunk(state, chunk_index,
-                           large_carve_request_t{.want = want,
-                                                 .bucket_index = bucket_index,
-                                                 .secret = secret}))
+    if (!carve_large_chunk(
+            state, chunk_index,
+            large_carve_request_t{.want = want, .bucket_index = bucket_index, .secret = secret}))
     {
         core_munmap(state, chunk_index);
         return false;
@@ -1471,7 +1465,7 @@ auto segment_free(core_state_t& state, std::size_t seg_index,
     {
         debug_poison(std::span<std::byte>(seg.base, release.charged), release.canary);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     side_table::register_canary(*state.root_handle, seg.base, release.charged,
                                 release.wipe ? 0 : release.canary);
 #endif
@@ -1508,9 +1502,9 @@ auto acquire_bump_chunk(core_state_t& state, std::size_t need) noexcept -> std::
         }
         core_munmap(state, chunk_index);
     }
-    return acquire_chunk(state, chunk_acquire_request_t{
-                                     .pool_index = generic_pool,
-                                     .minimum_bytes = need + alignof(std::max_align_t)});
+    return acquire_chunk(
+        state, chunk_acquire_request_t{.pool_index = generic_pool,
+                                       .minimum_bytes = need + alignof(std::max_align_t)});
 }
 
 // Cold-path checkout of a private hot slab with a reserved budget headroom.
@@ -1622,19 +1616,18 @@ struct alloc_result_t
                                          bool secret) noexcept -> bool
 {
     if (!array_reserve<kInitialRecords / kInitialClasses>(state, state.handlers,
-                                                         state.handlers.used + 1))
+                                                          state.handlers.used + 1))
     {
         return false;
     }
     const std::size_t index = state.handlers.used;
     state.handlers.used += 1;
-    checked_at(state.handlers, index) =
-        handler_rec_t{.ptr = seg.data,
-                      .bytes = seg.bytes,
-                      .alignment = alignment,
-                      .secret = secret,
-                      .active = true,
-                      .release = seg.release};
+    checked_at(state.handlers, index) = handler_rec_t{.ptr = seg.data,
+                                                      .bytes = seg.bytes,
+                                                      .alignment = alignment,
+                                                      .secret = secret,
+                                                      .active = true,
+                                                      .release = seg.release};
     side_table::register_handler_segment(handle, seg.data, seg.bytes, seg.release);
     if (secret)
     {
@@ -1657,7 +1650,8 @@ struct alloc_result_t
         return std::unexpected(outcome.error());
     }
     segment_t seg = *outcome;
-    auto reject = [&](memory_error_t err) -> std::expected<void, memory_error_t> {
+    auto reject = [&](memory_error_t err) -> std::expected<void, memory_error_t>
+    {
         if (seg.release != nullptr && seg.data != nullptr)
         {
             seg.release(seg);
@@ -1741,9 +1735,8 @@ struct alloc_result_t
         return false;
     }
     const auto& slab = checked_at(state.slabs, slab_index);
-    result.ptr = std::span<std::byte>(slab.data, slab.bytes)
-                     .subspan(offset, slab.slot_bytes)
-                     .data();
+    result.ptr =
+        std::span<std::byte>(slab.data, slab.bytes).subspan(offset, slab.slot_bytes).data();
     result.path = path_t::slab;
     result.slab_index = slab_index;
     result.charged = slab.slot_bytes;
@@ -1769,9 +1762,8 @@ struct alloc_result_t
     }
     if (alignment <= max_align && span <= state.config.chunk_bytes)
     {
-        if (handle.bump_chunk == kNoIndex ||
-            checked_at(state.chunks, handle.bump_chunk).bytes <
-                (handle.bump_offset + span + max_align))
+        if (handle.bump_chunk == kNoIndex || checked_at(state.chunks, handle.bump_chunk).bytes <
+                                                 (handle.bump_offset + span + max_align))
         {
             const std::size_t chunk_index = acquire_bump_chunk(state, span + max_align);
             if (chunk_index == kNoIndex)
@@ -1818,8 +1810,7 @@ struct alloc_result_t
         return false;
     }
     const std::size_t accounted = total_accounted(state);
-    if (accounted >= state.config.max_rss_bytes ||
-        length > state.config.max_rss_bytes - accounted)
+    if (accounted >= state.config.max_rss_bytes || length > state.config.max_rss_bytes - accounted)
     {
         return false;
     }
@@ -1838,20 +1829,20 @@ struct alloc_result_t
     auto* bytes_ptr = static_cast<std::byte*>(base);
     const std::size_t generic_pool = state.pools.used - 1;
     const std::size_t offset = align_up(ptr_addr(bytes_ptr), align) - ptr_addr(bytes_ptr);
-    std::byte* aligned = std::span<std::byte>(bytes_ptr, length).subspan(offset, length - offset).data();
-    checked_at(state.chunks, chunk_index) =
-        chunk_t{.data = aligned,
-                .map_base = bytes_ptr,
-                .bytes = length - offset,
-                .map_len = length,
-                .alignment = state.page_size,
-                .pool_index = generic_pool,
-                .bump_used = span,
-                .in_use = span,
-                .bump_generation = handle.bump_generation,
-                .bump_next = handle.bump_chunk,
-                .origin = segment_origin_t::root_chunk,
-                .active = true};
+    std::byte* aligned =
+        std::span<std::byte>(bytes_ptr, length).subspan(offset, length - offset).data();
+    checked_at(state.chunks, chunk_index) = chunk_t{.data = aligned,
+                                                    .map_base = bytes_ptr,
+                                                    .bytes = length - offset,
+                                                    .map_len = length,
+                                                    .alignment = state.page_size,
+                                                    .pool_index = generic_pool,
+                                                    .bump_used = span,
+                                                    .in_use = span,
+                                                    .bump_generation = handle.bump_generation,
+                                                    .bump_next = handle.bump_chunk,
+                                                    .origin = segment_origin_t::root_chunk,
+                                                    .active = true};
     handle.bump_chunk = chunk_index;
     handle.bump_offset = length - offset;
     state.chunk_count += 1;
@@ -1911,9 +1902,8 @@ struct dedicated_request_t
     {
         return {};
     }
-    const std::size_t length =
-        align_up(request.bytes, state.page_size) +
-        (align > state.page_size ? align - state.page_size : 0);
+    const std::size_t length = align_up(request.bytes, state.page_size) +
+                               (align > state.page_size ? align - state.page_size : 0);
     if (length > state.config.max_rss_bytes - resident)
     {
         return {};
@@ -1957,8 +1947,7 @@ struct dedicated_request_t
 }
 
 [[nodiscard]] auto raw_allocate(core_state_t& state, core_handle_t& handle, std::size_t bytes,
-                                std::size_t alignment, bool secret,
-                                alloc_result_t& result) noexcept
+                                std::size_t alignment, bool secret, alloc_result_t& result) noexcept
     -> std::expected<void, memory_error_t>
 {
     // All non-secret scope allocations come from the scope's intrusive bump
@@ -1996,9 +1985,7 @@ auto release_resource(core_state_t& state, const record_t& rec, void* ptr, bool 
         break;
     case path_t::large:
         segment_free(state, rec.seg_index,
-                     segment_release_t{.charged = rec.charged,
-                                       .canary = rec.canary,
-                                       .wipe = wipe});
+                     segment_release_t{.charged = rec.charged, .canary = rec.canary, .wipe = wipe});
         break;
     case path_t::huge:
     {
@@ -2008,9 +1995,10 @@ auto release_resource(core_state_t& state, const record_t& rec, void* ptr, bool 
         }
         else
         {
-            debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), rec.charged), rec.canary);
+            debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), rec.charged),
+                         rec.canary);
         }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
         side_table::register_canary(*state.root_handle, ptr, rec.charged, wipe ? 0 : rec.canary);
 #endif
         checked_at(state.chunks, rec.chunk_index).in_use -= rec.charged;
@@ -2022,7 +2010,7 @@ auto release_resource(core_state_t& state, const record_t& rec, void* ptr, bool 
     case path_t::bump:
     {
         debug_poison(std::span<std::byte>(static_cast<std::byte*>(ptr), rec.charged), rec.canary);
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
         side_table::register_canary(*state.root_handle, ptr, rec.charged, rec.canary);
 #endif
         auto& bump_chunk = checked_at(state.chunks, rec.chunk_index);
@@ -2079,7 +2067,7 @@ auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t al
     {
         return std::unexpected(memory_error_t::shut_down);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if ((handle.kind == core_owner_kind_t::thread || handle.kind == core_owner_kind_t::scope) &&
         !side_table::check_thread_token(handle, handle.id))
     {
@@ -2089,8 +2077,7 @@ auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t al
     root_lock_t lock(*handle.root);
     core_state_t& state = *handle.root;
     if (handle.closed || handle.root->root_handle == nullptr ||
-        !checked_at(state.owners, handle.owner_index).active ||
-        handle.root->root_handle->closed)
+        !checked_at(state.owners, handle.owner_index).active || handle.root->root_handle->closed)
     {
         return std::unexpected(memory_error_t::shut_down);
     }
@@ -2190,24 +2177,21 @@ struct deallocate_args_t
     for (std::size_t idx = 0; idx < state.chunks.capacity; ++idx)
     {
         const auto& chunk = checked_at(state.chunks, idx);
-        if (!chunk.active || chunk.hot_owner == kNoIndex ||
-            chunk.hot_owner == handle.owner_index)
+        if (!chunk.active || chunk.hot_owner == kNoIndex || chunk.hot_owner == handle.owner_index)
         {
             continue;
         }
         const auto base = ptr_addr(chunk.data);
         if (addr >= base && addr - base < chunk.bytes)
         {
-            return handle.kind == core_owner_kind_t::scope
-                       ? memory_error_t::scope_violation
-                       : memory_error_t::foreign_pointer;
+            return handle.kind == core_owner_kind_t::scope ? memory_error_t::scope_violation
+                                                           : memory_error_t::foreign_pointer;
         }
     }
     return memory_error_t::foreign_pointer;
 }
 
-auto core_deallocate_impl(core_handle_t& handle, void* ptr,
-                          const deallocate_args_t& args) noexcept
+auto core_deallocate_impl(core_handle_t& handle, void* ptr, const deallocate_args_t& args) noexcept
     -> std::expected<void, memory_error_t>
 {
     (void)args;
@@ -2219,7 +2203,7 @@ auto core_deallocate_impl(core_handle_t& handle, void* ptr,
     {
         return std::unexpected(memory_error_t::shut_down);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if ((handle.kind == core_owner_kind_t::thread || handle.kind == core_owner_kind_t::scope) &&
         !side_table::check_thread_token(handle, handle.id))
     {
@@ -2281,7 +2265,7 @@ auto core_scope_reset_impl(core_handle_t& handle) noexcept -> std::expected<void
     {
         return std::unexpected(memory_error_t::invalid_config);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (!side_table::check_thread_token(handle, handle.id))
     {
         std::abort();
@@ -2361,8 +2345,8 @@ struct hot_totals_t
 
 // Cold-path aggregation from root-owned published state. Reads only immutable
 // parent links; never touches another thread's private hot fields.
-[[nodiscard]] auto subtree_hot_totals(core_state_t& state,
-                                      const core_handle_t& handle) noexcept -> hot_totals_t
+[[nodiscard]] auto subtree_hot_totals(core_state_t& state, const core_handle_t& handle) noexcept
+    -> hot_totals_t
 {
     hot_totals_t totals{};
     for (std::size_t idx = 0; idx < state.owners.capacity; ++idx)
@@ -2383,8 +2367,7 @@ struct hot_totals_t
             continue;
         }
         bool in_subtree = false;
-        for (const core_handle_t* cursor = owner.handle; cursor != nullptr;
-             cursor = cursor->parent)
+        for (const core_handle_t* cursor = owner.handle; cursor != nullptr; cursor = cursor->parent)
         {
             if (cursor == &handle)
             {
@@ -2403,8 +2386,7 @@ struct hot_totals_t
     return totals;
 }
 
-auto core_stats_impl(const core_handle_t& handle) noexcept
-    -> memory_stats_t
+auto core_stats_impl(const core_handle_t& handle) noexcept -> memory_stats_t
 {
     root_lock_t lock(*handle.root);
     core_state_t& state = *handle.root;
@@ -2458,7 +2440,7 @@ auto shutdown_chunks(core_state_t& state, core_handle_t& handle) noexcept -> voi
                                                 byte_end(chunk.map_base, chunk.map_len));
         }
         (void)::munmap(chunk.map_base, chunk.map_len);
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
         state.debug_counters.munmap_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
         // Every chunk tracks its in-use share of map_len explicitly; dedicated
@@ -2520,7 +2502,7 @@ auto core_shutdown_impl(core_handle_t& handle) noexcept -> void
     core_state_t& state = *handle.root;
     {
         root_lock_t lock(state);
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
         if (state.live_children != 0)
         {
             std::abort();
@@ -2551,7 +2533,7 @@ auto core_shutdown_impl(core_handle_t& handle) noexcept -> void
         side_table::unregister_resource(handle, handle.id);
         release_root_arrays(state);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     state.debug_counters.munmap_calls.fetch_add(kTwo, std::memory_order_relaxed);
     handle.final_counters = state.debug_counters.snapshot();
 #endif
@@ -2565,8 +2547,7 @@ auto core_shutdown_impl(core_handle_t& handle) noexcept -> void
     handle.initialized = false;
 }
 
-auto core_rebind_impl(core_handle_t& handle,
-                                                      const void* new_id) noexcept -> void
+auto core_rebind_impl(core_handle_t& handle, const void* new_id) noexcept -> void
 {
     root_lock_t lock(*handle.root);
     core_state_t& state = *handle.root;
@@ -2620,10 +2601,10 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
 [[nodiscard]] auto validate_config(const memory_config_t& cfg,
                                    std::span<const std::size_t> provided) noexcept -> bool
 {
-    if (cfg.chunk_bytes == 0 || cfg.chunk_bytes < cfg.large_pool_max ||
-        cfg.small_threshold == 0 || cfg.small_threshold >= cfg.medium_threshold ||
-        cfg.medium_threshold > cfg.large_pool_max || cfg.slabs_per_class == 0 ||
-        cfg.thread_cache_cap == 0 || cfg.max_rss_bytes < cfg.chunk_bytes || provided.empty())
+    if (cfg.chunk_bytes == 0 || cfg.chunk_bytes < cfg.large_pool_max || cfg.small_threshold == 0 ||
+        cfg.small_threshold >= cfg.medium_threshold || cfg.medium_threshold > cfg.large_pool_max ||
+        cfg.slabs_per_class == 0 || cfg.thread_cache_cap == 0 ||
+        cfg.max_rss_bytes < cfg.chunk_bytes || provided.empty())
     {
         return false;
     }
@@ -2690,16 +2671,14 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
                        .initialized = true};
         }
     }
-    checked_at(state.pools, pool_count - 1) =
-        pool_t{.class_bytes = state.config.chunk_bytes,
-               .base_alignment = max_align,
-               .initialized = true};
+    checked_at(state.pools, pool_count - 1) = pool_t{
+        .class_bytes = state.config.chunk_bytes, .base_alignment = max_align, .initialized = true};
     return true;
 }
 
 template <std::size_t Capacity>
-[[nodiscard]] auto init_free_stack(core_state_t& state,
-                                   mmap_array_t<std::size_t>& stack) noexcept -> bool
+[[nodiscard]] auto init_free_stack(core_state_t& state, mmap_array_t<std::size_t>& stack) noexcept
+    -> bool
 {
     if (!array_reserve<Capacity>(state, stack, Capacity))
     {
@@ -2768,7 +2747,8 @@ template <initial_capacities_t Caps>
 
 auto release_root_arrays(core_state_t& state) noexcept -> void
 {
-    auto release_array = [&](auto& array) {
+    auto release_array = [&](auto& array) -> void
+    {
         if (array.data != nullptr)
         {
             unmap_bytes(state, array.data, array.bytes);
@@ -2806,9 +2786,10 @@ template <memory_policy Policy>
     -> std::expected<void, memory_error_t>
 {
     const auto& provided = cfg.size_classes.empty() ? default_size_classes() : cfg.size_classes;
-    const auto handler = cfg.on_exhausted != nullptr ? cfg.on_exhausted
-                                                     : &default_exhaustion_handler;
-    auto reject_config = [&]() -> std::expected<void, memory_error_t> {
+    const auto handler =
+        cfg.on_exhausted != nullptr ? cfg.on_exhausted : &default_exhaustion_handler;
+    auto reject_config = [&]() -> std::expected<void, memory_error_t>
+    {
         (void)handler(0, 0, cfg.max_rss_bytes);
         return std::unexpected(memory_error_t::invalid_config);
     };
@@ -2823,21 +2804,21 @@ template <memory_policy Policy>
     {
         return reject_config();
     }
-    void* base = ::mmap(nullptr, root_bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* base =
+        ::mmap(nullptr, root_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED)
     {
         return std::unexpected(memory_error_t::exhausted);
     }
-    void* sync_base = ::mmap(nullptr, sync_bytes, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* sync_base =
+        ::mmap(nullptr, sync_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (sync_base == MAP_FAILED)
     {
         (void)::munmap(base, root_bytes);
         return std::unexpected(memory_error_t::exhausted);
     }
     auto& state = *::new (base) core_state_t{};
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     // Account for the two root mappings created before state existed; their
     // munmaps are counted at shutdown.
     state.debug_counters.mmap_calls.store(kTwo, std::memory_order_relaxed);
@@ -2868,8 +2849,7 @@ template <memory_policy Policy>
     }
     handle.initialized = true;
     handle.epoch = side_table::next_epoch(handle);
-    if (!alloc_owner_index(state, handle.owner_index) ||
-        !register_owner(state, handle, owner_id))
+    if (!alloc_owner_index(state, handle.owner_index) || !register_owner(state, handle, owner_id))
     {
         side_table::unregister_resource(handle, handle.id);
         release_root_arrays(state);
@@ -2965,15 +2945,18 @@ auto core_init_checked(core_handle_t& handle, const memory_config_t& cfg, const 
     return core_init_impl<Policy>(handle, cfg, owner_id, name, budget, kind, parent);
 }
 
-template auto core_init_checked<single_thread_t>(
-    core_handle_t&, const memory_config_t&, const void*, std::string_view, std::size_t,
-    core_owner_kind_t, core_handle_t*) noexcept -> std::expected<void, memory_error_t>;
-template auto core_init_checked<lock_free_t>(
-    core_handle_t&, const memory_config_t&, const void*, std::string_view, std::size_t,
-    core_owner_kind_t, core_handle_t*) noexcept -> std::expected<void, memory_error_t>;
-template auto core_init_checked<thread_safe_t>(
-    core_handle_t&, const memory_config_t&, const void*, std::string_view, std::size_t,
-    core_owner_kind_t, core_handle_t*) noexcept -> std::expected<void, memory_error_t>;
+template auto core_init_checked<single_thread_t>(core_handle_t&, const memory_config_t&,
+                                                 const void*, std::string_view, std::size_t,
+                                                 core_owner_kind_t, core_handle_t*) noexcept
+    -> std::expected<void, memory_error_t>;
+template auto core_init_checked<lock_free_t>(core_handle_t&, const memory_config_t&, const void*,
+                                             std::string_view, std::size_t, core_owner_kind_t,
+                                             core_handle_t*) noexcept
+    -> std::expected<void, memory_error_t>;
+template auto core_init_checked<thread_safe_t>(core_handle_t&, const memory_config_t&, const void*,
+                                               std::string_view, std::size_t, core_owner_kind_t,
+                                               core_handle_t*) noexcept
+    -> std::expected<void, memory_error_t>;
 
 template <memory_policy Policy>
 auto core_init(core_handle_t& handle, const memory_config_t& cfg, const void* owner_id,
@@ -3011,8 +2994,8 @@ auto core_allocate(core_handle_t& handle, std::size_t bytes, std::size_t alignme
     {
         return std::unexpected(memory_error_t::alignment_unsupported);
     }
-    if (!secret && (handle.kind == core_owner_kind_t::thread ||
-                    handle.kind == core_owner_kind_t::scope) &&
+    if (!secret &&
+        (handle.kind == core_owner_kind_t::thread || handle.kind == core_owner_kind_t::scope) &&
         handle.initialized && !handle.closed && handle.root != nullptr &&
         handle.root->root_handle != nullptr && !handle.root->root_handle->closed)
     {
@@ -3048,8 +3031,7 @@ auto core_deallocate(core_handle_t& handle, void* ptr, std::size_t bytes,
     {
         return std::unexpected(memory_error_t::foreign_pointer);
     }
-    if (handle.initialized && handle.root != nullptr &&
-        hot_deallocate(*handle.root, handle, ptr))
+    if (handle.initialized && handle.root != nullptr && hot_deallocate(*handle.root, handle, ptr))
     {
         return {};
     }
@@ -3098,7 +3080,7 @@ auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool
     return is_reconciled(*handle.root);
 }
 
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
 auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_counters_t
 {
     return handle.root != nullptr ? handle.root->debug_counters.snapshot() : handle.final_counters;
@@ -3132,7 +3114,7 @@ auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void
                                             byte_end(chunk.map_base, chunk.map_len));
     }
     (void)::munmap(chunk.map_base, chunk.map_len);
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     ++state.debug_counters.munmap_calls;
 #endif
     if (chunk.map_len > state.bytes_mmap || chunk.map_len > state.bytes_cached)
@@ -3146,8 +3128,8 @@ auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void
     push_index_grow<kInitialChunks>(state, state.free_chunks, chunk_index);
 }
 
-auto core_register_secret_range(core_handle_t& handle, const void* begin,
-                                const void* end) noexcept -> void
+auto core_register_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void
 {
     side_table::register_secret_range(handle, begin, end);
 }

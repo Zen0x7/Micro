@@ -31,8 +31,8 @@ auto register_allocation(core_handle_t& handle, const void* owner_id, void* ptr,
                          std::size_t alignment, bool secret, std::size_t epoch,
                          std::size_t canary) noexcept -> void;
 auto unregister_allocation(core_handle_t& handle, const void* owner_id, void* ptr) noexcept -> void;
-auto query_allocation(const core_handle_t& handle, const void* owner_id,
-                      const void* ptr) noexcept -> std::optional<allocation_info_t>;
+auto query_allocation(const core_handle_t& handle, const void* owner_id, const void* ptr) noexcept
+    -> std::optional<allocation_info_t>;
 
 auto register_canary(core_handle_t& handle, void* ptr, std::size_t bytes,
                      std::size_t canary) noexcept -> void;
@@ -41,10 +41,10 @@ auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t cana
 
 auto check_thread_token(const core_handle_t& handle, const void* owner_id) noexcept -> bool;
 
-auto register_secret_range(core_handle_t& handle, const void* begin,
-                           const void* end) noexcept -> void;
-auto unregister_secret_range(core_handle_t& handle, const void* begin,
-                             const void* end) noexcept -> void;
+auto register_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void;
+auto unregister_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void;
 auto is_secret_range(const core_handle_t& handle, const void* ptr) noexcept -> bool;
 
 auto register_handler_segment(core_handle_t& handle, void* ptr, std::size_t bytes,

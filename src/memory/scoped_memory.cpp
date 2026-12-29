@@ -15,14 +15,12 @@ namespace micro::memory
 namespace
 {
 
-template <class Storage>
-auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto init_core_handle(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *std::construct_at(detail::aligned_slot<detail::core_handle_t>(storage));
 }
 
-template <class Storage>
-auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
+template <class Storage> auto core_handle_of(Storage& storage) noexcept -> detail::core_handle_t&
 {
     return *detail::aligned_slot<detail::core_handle_t>(storage);
 }
@@ -52,7 +50,7 @@ template <class Policy> scoped_memory_t<Policy>::~scoped_memory_t()
     auto& handle = core_handle_of(storage_);
     if (handle.initialized)
     {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
         if (!detail::core_check_parent_epoch(handle))
         {
             std::abort();
@@ -66,7 +64,9 @@ template <class Policy> scoped_memory_t<Policy>::~scoped_memory_t()
     }
 }
 
-template <class Policy> scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t&& other) noexcept
+template <class Policy>
+scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t&& other) noexcept
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
 {
     auto& src = core_handle_of(other.storage_);
     auto& dst = init_core_handle(storage_);
@@ -80,6 +80,14 @@ template <class Policy> auto scoped_memory_t<Policy>::stats() const noexcept -> 
     return detail::core_stats(core_handle_of(storage_));
 }
 
+#ifdef MICRO_MEMORY_DEBUG
+template <class Policy>
+auto scoped_memory_t<Policy>::debug_counters() const noexcept -> detail::core_debug_counters_t
+{
+    return detail::core_debug_counters(core_handle_of(storage_));
+}
+#endif
+
 template <class Policy>
 auto scoped_memory_t<Policy>::reset() noexcept -> std::expected<void, memory_error_t>
 {
@@ -88,7 +96,7 @@ auto scoped_memory_t<Policy>::reset() noexcept -> std::expected<void, memory_err
     {
         return std::unexpected(memory_error_t::invalid_config);
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (!detail::core_check_parent_epoch(handle))
     {
         std::abort();
@@ -99,6 +107,7 @@ auto scoped_memory_t<Policy>::reset() noexcept -> std::expected<void, memory_err
 
 template <class Policy>
 scoped_memory_t<Policy>::scoped_memory_t(thread_memory_t<Policy>& parent, budget_t budget) noexcept
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
 {
     auto& parent_handle = core_handle_of(parent.storage_);
     auto& handle = init_core_handle(storage_);
@@ -111,6 +120,7 @@ scoped_memory_t<Policy>::scoped_memory_t(thread_memory_t<Policy>& parent, budget
 
 template <class Policy>
 scoped_memory_t<Policy>::scoped_memory_t(scoped_memory_t<Policy>& parent, budget_t budget) noexcept
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<scoped_memory_t>())
 {
     auto& parent_handle = core_handle_of(parent.storage_);
     auto& handle = init_core_handle(storage_);
@@ -143,34 +153,6 @@ auto scoped_memory_t<Policy>::deallocate(void* ptr, std::size_t bytes,
     -> std::expected<void, memory_error_t>
 {
     return detail::core_deallocate(core_handle_of(storage_), ptr, bytes, alignment);
-}
-
-template <class Policy>
-auto scoped_memory_t<Policy>::do_allocate(std::size_t bytes, std::size_t alignment) -> void*
-{
-    const auto result = allocate(bytes, alignment);
-    if (!result)
-    {
-        std::abort();
-    }
-    return *result;
-}
-
-template <class Policy>
-auto scoped_memory_t<Policy>::do_deallocate(void* ptr, std::size_t bytes,
-                                            std::size_t alignment) -> void
-{
-    if (!deallocate(ptr, bytes, alignment))
-    {
-        std::abort();
-    }
-}
-
-template <class Policy>
-auto scoped_memory_t<Policy>::do_is_equal(const std::pmr::memory_resource& other) const noexcept
-    -> bool
-{
-    return this == &other;
 }
 
 template class scoped_memory_t<single_thread_t>;

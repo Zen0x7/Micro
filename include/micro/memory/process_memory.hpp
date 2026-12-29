@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <expected>
 #include <memory_resource>
+#include <micro/memory/detail/pmr_base.hpp>
 #include <micro/memory/detail/storage.hpp>
 #include <micro/memory/types.hpp>
 #include <string_view>
@@ -15,7 +16,7 @@ namespace micro::memory
 
 template <class Policy> class region_t;
 
-template <class Policy = thread_safe_t> class process_memory_t : public std::pmr::memory_resource
+template <class Policy = thread_safe_t> class process_memory_t : public detail::pmr_resource_base
 {
     static_assert(memory_policy<Policy>);
 
@@ -32,6 +33,9 @@ template <class Policy = thread_safe_t> class process_memory_t : public std::pmr
     auto close() noexcept -> void;
     auto shutdown() noexcept -> void;
     [[nodiscard]] auto stats() const noexcept -> memory_stats_t;
+#ifdef MICRO_MEMORY_DEBUG
+    [[nodiscard]] auto debug_counters() const noexcept -> detail::core_debug_counters_t;
+#endif
 
     auto allocate(std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void*, memory_error_t>;
@@ -39,12 +43,6 @@ template <class Policy = thread_safe_t> class process_memory_t : public std::pmr
         -> std::expected<void*, memory_error_t>;
     auto deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void, memory_error_t>;
-
-  protected:
-    auto do_allocate(std::size_t bytes, std::size_t alignment) -> void* override;
-    auto do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) -> void override;
-    [[nodiscard]] auto do_is_equal(const std::pmr::memory_resource& other) const noexcept
-        -> bool override;
 
   private:
     template <class> friend class region_t;

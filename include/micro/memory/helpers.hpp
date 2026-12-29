@@ -38,21 +38,23 @@ concept fallible_allocator = requires(Resource& res, std::size_t bytes, std::siz
 };
 
 template <class Resource>
-concept secret_allocator = fallible_allocator<Resource> &&
-                           requires(Resource& res, std::size_t bytes, std::size_t alignment,
-                                    secret_t secret) {
-                               { res.allocate(bytes, alignment, secret) }
-                                   -> std::same_as<std::expected<void*, memory_error_t>>;
-                           };
+concept secret_allocator =
+    fallible_allocator<Resource> &&
+    requires(Resource& res, std::size_t bytes, std::size_t alignment, secret_t secret) {
+        {
+            res.allocate(bytes, alignment, secret)
+        } -> std::same_as<std::expected<void*, memory_error_t>>;
+    };
 
 template <class Resource>
-concept fallible_deallocator = requires(Resource& res, void* ptr, std::size_t bytes,
-                                        std::size_t alignment) {
-    { res.deallocate(ptr, bytes, alignment) } -> std::same_as<std::expected<void, memory_error_t>>;
-};
+concept fallible_deallocator =
+    requires(Resource& res, void* ptr, std::size_t bytes, std::size_t alignment) {
+        {
+            res.deallocate(ptr, bytes, alignment)
+        } -> std::same_as<std::expected<void, memory_error_t>>;
+    };
 
-template <class T, class Storage>
-auto aligned_slot(Storage& storage) noexcept -> T*
+template <class T, class Storage> auto aligned_slot(Storage& storage) noexcept -> T*
 {
     static_assert(sizeof(T) <= storage_bytes);
     static_assert(alignof(T) <= alignof(std::max_align_t));
@@ -64,8 +66,7 @@ auto aligned_slot(Storage& storage) noexcept -> T*
     return std::launder(std::bit_cast<T*>(bytes));
 }
 
-template <class T, class Storage>
-auto aligned_slot(const Storage& storage) noexcept -> const T*
+template <class T, class Storage> auto aligned_slot(const Storage& storage) noexcept -> const T*
 {
     static_assert(sizeof(T) <= storage_bytes);
     static_assert(alignof(T) <= alignof(std::max_align_t));
@@ -96,17 +97,16 @@ struct allocation_guard
 };
 
 template <secret_allocator Resource>
-auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment,
-                  bool secret) noexcept -> std::expected<void*, memory_error_t>
+auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool secret) noexcept
+    -> std::expected<void*, memory_error_t>
 {
-    return secret ? res.allocate(bytes, alignment, secret_t{})
-                  : res.allocate(bytes, alignment);
+    return secret ? res.allocate(bytes, alignment, secret_t{}) : res.allocate(bytes, alignment);
 }
 
 template <fallible_allocator Resource>
     requires(!secret_allocator<Resource>)
-auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment,
-                  bool secret) noexcept -> std::expected<void*, memory_error_t>
+auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool secret) noexcept
+    -> std::expected<void*, memory_error_t>
 {
     (void)secret;
     return res.allocate(bytes, alignment);
@@ -116,8 +116,8 @@ auto try_allocate(std::pmr::memory_resource& res, std::size_t bytes, std::size_t
                   bool secret) noexcept -> std::expected<void*, memory_error_t>;
 
 template <fallible_deallocator Resource>
-auto try_deallocate(Resource& res, void* ptr, std::size_t bytes,
-                    std::size_t alignment) noexcept -> std::expected<void, memory_error_t>
+auto try_deallocate(Resource& res, void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+    -> std::expected<void, memory_error_t>
 {
     return res.deallocate(ptr, bytes, alignment);
 }
@@ -141,8 +141,8 @@ class resource_deleter
 };
 
 template <memory_rebind_copyable T>
-auto copy_into(std::pmr::memory_resource& dst,
-               const T& src) noexcept -> std::expected<T, memory_error_t>
+auto copy_into(std::pmr::memory_resource& dst, const T& src) noexcept
+    -> std::expected<T, memory_error_t>
 {
     return src.rebind_copy(dst);
 }
@@ -157,8 +157,8 @@ namespace detail
 {
 
 template <class T, class Resource, bool Secret, class... Args>
-auto allocate_unique_impl(Resource& res, Args&&... args)
-    noexcept(std::is_nothrow_constructible_v<T, Args...>)
+auto allocate_unique_impl(Resource& res,
+                          Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
     -> std::expected<std::unique_ptr<T, resource_deleter>, memory_error_t>
 {
     auto result = try_allocate(res, sizeof(T), alignof(T), Secret);

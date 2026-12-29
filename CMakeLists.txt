@@ -7,6 +7,12 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# CMake < 3.30 does not map CXX_STANDARD 23 to a compiler flag, which leaves
+# QEMU images (CMake 3.28) compiling in C++17 and hiding <expected>.
+if(CMAKE_VERSION VERSION_LESS 3.30)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-std=c++23>)
+endif()
+
 option(MICRO_BUILD_TESTS "Build the test suite" OFF)
 option(MICRO_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
 option(MICRO_MEMORY_DEBUG "Enable out-of-line memory debug instrumentation" OFF)

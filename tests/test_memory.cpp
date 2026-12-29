@@ -4,11 +4,11 @@
 #include <array>
 #include <bit>
 #include <chrono>
-#include <ctime>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <expected>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -56,24 +56,16 @@ auto small_config() noexcept -> memory_config_t
 }
 
 #if defined(MICRO_MEMORY_DEBUG)
-// Debug-only access to root-owned core instrumentation. Every public memory
-// type starts with the std::pmr::memory_resource vptr followed by an
-// alignas(max_align_t) storage whose state member holds core_handle_t first.
+// Debug-only access to root-owned core instrumentation through the public accessor.
 template <class Policy, class Resource>
 [[nodiscard]] auto debug_counters_of(const Resource& resource) noexcept
     -> detail::core_debug_counters_t
 {
-    const auto base = detail::ptr_addr(std::addressof(resource));
-    constexpr std::size_t kStorageOffset =
-        detail::align_up(sizeof(void*), alignof(std::max_align_t));
-    constexpr std::size_t kStateOffset =
-        std::is_empty_v<detail::sync_members<Policy>>
-            ? 0
-            : detail::align_up(sizeof(detail::sync_members<Policy>), alignof(std::max_align_t));
-    const auto addr =
-        detail::align_up(base + kStorageOffset + kStateOffset, alignof(detail::core_handle_t));
-    const auto* handle = std::launder(std::bit_cast<const detail::core_handle_t*>(addr));
-    return detail::core_debug_counters(*handle);
+#ifdef MICRO_MEMORY_DEBUG
+    return resource.debug_counters();
+#else
+    return {};
+#endif
 }
 #endif
 
@@ -142,22 +134,22 @@ concept fallible_resource = requires(T& res, std::size_t bytes, std::size_t alig
 };
 
 template <fallible_resource R>
-auto try_alloc(R& res, std::size_t bytes,
-               std::size_t alignment) noexcept -> std::expected<void*, memory_error_t>
+auto try_alloc(R& res, std::size_t bytes, std::size_t alignment) noexcept
+    -> std::expected<void*, memory_error_t>
 {
     return res.allocate(bytes, alignment);
 }
 
 template <class Policy>
-auto try_alloc(scoped_memory_t<Policy>& res, std::size_t bytes,
-               std::size_t alignment) noexcept -> std::expected<void*, memory_error_t>
+auto try_alloc(scoped_memory_t<Policy>& res, std::size_t bytes, std::size_t alignment) noexcept
+    -> std::expected<void*, memory_error_t>
 {
     return detail::try_allocate(res, bytes, alignment, false);
 }
 
 template <class R>
-auto try_dealloc(R& res, void* p, std::size_t bytes,
-                 std::size_t alignment) noexcept -> std::expected<void, memory_error_t>
+auto try_dealloc(R& res, void* p, std::size_t bytes, std::size_t alignment) noexcept
+    -> std::expected<void, memory_error_t>
 {
     return res.deallocate(p, bytes, alignment);
 }
@@ -212,8 +204,8 @@ auto reset_handler_probe() noexcept -> void
     g_handler_budget_left = 0;
 }
 
-auto rejecting_handler(std::size_t want, std::size_t alignment,
-                       std::size_t budget_left) noexcept -> std::expected<segment_t, memory_error_t>
+auto rejecting_handler(std::size_t want, std::size_t alignment, std::size_t budget_left) noexcept
+    -> std::expected<segment_t, memory_error_t>
 {
     ++g_handler_calls;
     g_handler_want = want;
@@ -239,8 +231,8 @@ auto handler_release(segment_t& seg) noexcept -> void
     }
 }
 
-auto supplying_handler(std::size_t want, std::size_t alignment,
-                       std::size_t budget_left) noexcept -> std::expected<segment_t, memory_error_t>
+auto supplying_handler(std::size_t want, std::size_t alignment, std::size_t budget_left) noexcept
+    -> std::expected<segment_t, memory_error_t>
 {
     ++g_handler_calls;
     g_handler_want = want;
@@ -705,15 +697,15 @@ TEST(LifetimeInvariants, ThousandNestedScopesWithLazyChunkAcquisition)
     auto first = mem.scope(budget_t{64 << 10});
     const auto initial_chunks = root.stats().chunks;
     auto descend = [&](auto&& self, scoped_memory_t<single_thread_t>& parent,
-                       std::size_t depth) -> void {
+                       std::size_t depth) -> void
+    {
         if (depth == kDepth)
         {
             EXPECT_EQ(parent.stats().scope_depth, kDepth);
             EXPECT_EQ(root.stats().chunks, initial_chunks)
                 << "scope construction acquired chunks eagerly";
             auto result = try_alloc(parent, kBytes, 16);
-            ASSERT_TRUE(result.has_value())
-                << "err=" << static_cast<int>(result.error());
+            ASSERT_TRUE(result.has_value()) << "err=" << static_cast<int>(result.error());
             EXPECT_TRUE(parent.deallocate(*result, kBytes, 16).has_value());
             return;
         }
@@ -933,10 +925,8 @@ TEST(FragmentationInvariants, NonSecretScopeResetIsOOne)
     EXPECT_EQ(deltas[0].lock_acquisitions, deltas[1].lock_acquisitions)
         << "F4: reset lock acquisitions scaled with object count";
 #endif
-    const auto small_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[0]).count();
-    const auto large_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[1]).count();
+    const auto small_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[0]).count();
+    const auto large_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed[1]).count();
     EXPECT_LT(large_ns, small_ns * 8 + 5000000) << "F4: reset time scaled with object count";
 }
 
@@ -1242,7 +1232,8 @@ TEST(ConcurrencyInvariants, ThroughputScalingSmoke)
     auto& net = root.region("network", budget_t{8 << 20});
     std::array<double, 3> throughput{};
 
-    const auto cpu_seconds = []() noexcept -> double {
+    const auto cpu_seconds = []() noexcept -> double
+    {
         timespec stamp{};
         if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp) != 0)
         {
@@ -1671,7 +1662,8 @@ TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
         EXPECT_EQ(after.count(mapping), 0u) << "L7: residual mapping " << mapping;
     }
 #else
-    SUCCEED() << "L7 /proc/self/maps delta skipped under TSan (runtime mappings); mmap/munmap counter check active";
+    SUCCEED() << "L7 /proc/self/maps delta skipped under TSan (runtime mappings); mmap/munmap "
+                 "counter check active";
 #endif
 }
 

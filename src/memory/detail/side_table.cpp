@@ -49,9 +49,9 @@ class side_guard_t
         }
         else if (state.sync_kind == sync_kind_t::thread_safe)
         {
-            mutex_ = &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))
-                          ->mutex;
-#if defined(MICRO_MEMORY_DEBUG)
+            mutex_ =
+                &std::launder(static_cast<sync_members<thread_safe_t>*>(state.sync_storage))->mutex;
+#ifdef MICRO_MEMORY_DEBUG
             state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
 #endif
             mutex_->lock();
@@ -106,8 +106,8 @@ class side_guard_t
 // unregistration decrements it when marking a tombstone, so tables never grow
 // with churn and never saturate with tombstones.
 template <class T>
-[[nodiscard]] auto probe_insert(mmap_array_t<T>& table, std::size_t start,
-                                const T& entry) noexcept -> bool
+[[nodiscard]] auto probe_insert(mmap_array_t<T>& table, std::size_t start, const T& entry) noexcept
+    -> bool
 {
     if (table.capacity == 0)
     {
@@ -153,8 +153,8 @@ template <class T>
 
 auto rehash_ids(core_state_t& state) noexcept -> bool
 {
-    const std::size_t grown = state.id_map.capacity == 0 ? kInitialHashCapacity
-                                                         : state.id_map.capacity * 2;
+    const std::size_t grown =
+        state.id_map.capacity == 0 ? kInitialHashCapacity : state.id_map.capacity * 2;
     return grow_hash(state, state.id_map, grown, insert_id_entry);
 }
 
@@ -187,8 +187,8 @@ auto rehash_ids(core_state_t& state) noexcept -> bool
 
 auto rehash_allocs(core_state_t& state) noexcept -> bool
 {
-    const std::size_t grown = state.debug_allocs.capacity == 0 ? kInitialAllocCapacity
-                                                               : state.debug_allocs.capacity * 2;
+    const std::size_t grown =
+        state.debug_allocs.capacity == 0 ? kInitialAllocCapacity : state.debug_allocs.capacity * 2;
     return grow_hash(state, state.debug_allocs, grown, insert_alloc_entry);
 }
 
@@ -230,8 +230,8 @@ auto rehash_canaries(core_state_t& state) noexcept -> bool
 // Secret ranges form a sorted compact array per root: one entry per registered
 // chunk or handler segment, not one per page. Lookup is O(log n) with binary
 // search, registration/unregistration O(log n + n) in the number of ranges.
-[[nodiscard]] auto lower_bound_range(const core_state_t& state,
-                                     std::uintptr_t addr) noexcept -> std::size_t
+[[nodiscard]] auto lower_bound_range(const core_state_t& state, std::uintptr_t addr) noexcept
+    -> std::size_t
 {
     std::size_t low = 0;
     std::size_t high = state.ranges.used;
@@ -250,8 +250,8 @@ auto rehash_canaries(core_state_t& state) noexcept -> bool
     return low;
 }
 
-auto insert_range_at(core_state_t& state, std::size_t pos,
-                     const secret_range_t& entry) noexcept -> void
+auto insert_range_at(core_state_t& state, std::size_t pos, const secret_range_t& entry) noexcept
+    -> void
 {
     if (!array_reserve<kInitialRangeCapacity>(state, state.ranges, state.ranges.used + 1))
     {
@@ -294,15 +294,15 @@ auto insert_range_at(core_state_t& state, std::size_t pos,
 
 auto rehash_handlers(core_state_t& state) noexcept -> bool
 {
-    const std::size_t grown = state.side_handlers.capacity == 0 ? kInitialHashCapacity
-                                                           : state.side_handlers.capacity * 2;
+    const std::size_t grown =
+        state.side_handlers.capacity == 0 ? kInitialHashCapacity : state.side_handlers.capacity * 2;
     return grow_hash(state, state.side_handlers, grown, insert_handler_entry);
 }
 
 } // namespace
 
-auto register_resource(core_handle_t& handle, const void* owner_id, std::size_t thread_token) noexcept
-    -> void
+auto register_resource(core_handle_t& handle, const void* owner_id,
+                       std::size_t thread_token) noexcept -> void
 {
     if (owner_id == nullptr)
     {
@@ -376,15 +376,14 @@ auto register_allocation(core_handle_t& handle, const void* owner_id, void* ptr,
                          std::size_t alignment, bool secret, std::size_t epoch,
                          std::size_t canary) noexcept -> void
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (owner_id == nullptr || ptr == nullptr)
     {
         return;
     }
     side_guard_t guard(handle);
     core_state_t& state = *handle.root;
-    if (needs_growth(state.debug_allocs.used, state.debug_allocs.capacity) &&
-        !rehash_allocs(state))
+    if (needs_growth(state.debug_allocs.used, state.debug_allocs.capacity) && !rehash_allocs(state))
     {
         side_table_fatal("allocation registration");
     }
@@ -424,7 +423,7 @@ auto register_allocation(core_handle_t& handle, const void* owner_id, void* ptr,
 
 auto unregister_allocation(core_handle_t& handle, const void* owner_id, void* ptr) noexcept -> void
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (owner_id == nullptr || ptr == nullptr)
     {
         return;
@@ -449,10 +448,10 @@ auto unregister_allocation(core_handle_t& handle, const void* owner_id, void* pt
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) - fixed side-table signature
-auto query_allocation(const core_handle_t& handle, const void* owner_id,
-                      const void* ptr) noexcept -> std::optional<allocation_info_t>
+auto query_allocation(const core_handle_t& handle, const void* owner_id, const void* ptr) noexcept
+    -> std::optional<allocation_info_t>
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (owner_id == nullptr || ptr == nullptr)
     {
         return std::nullopt;
@@ -463,9 +462,8 @@ auto query_allocation(const core_handle_t& handle, const void* owner_id,
     if (slot < state.debug_allocs.capacity && checked_at(state.debug_allocs, slot).id == owner_id)
     {
         const auto& entry = checked_at(state.debug_allocs, slot);
-        return allocation_info_t{.epoch = entry.epoch,
-                                 .canary = entry.canary,
-                                 .secret = entry.secret};
+        return allocation_info_t{
+            .epoch = entry.epoch, .canary = entry.canary, .secret = entry.secret};
     }
     return std::nullopt;
 #else
@@ -480,7 +478,7 @@ auto query_allocation(const core_handle_t& handle, const void* owner_id,
 auto register_canary(core_handle_t& handle, void* ptr, std::size_t bytes,
                      std::size_t canary) noexcept -> void
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (ptr == nullptr)
     {
         return;
@@ -515,10 +513,9 @@ auto register_canary(core_handle_t& handle, void* ptr, std::size_t bytes,
 #endif
 }
 
-auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t canary) noexcept
-    -> bool
+auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t canary) noexcept -> bool
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (ptr == nullptr)
     {
         return false;
@@ -542,10 +539,10 @@ auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t cana
         return true;
     }
     const auto expected = static_cast<unsigned char>(entry.canary & kCanaryMaskByte);
-    const auto bytes = std::span<const unsigned char>(
-        static_cast<const unsigned char*>(ptr), entry.bytes);
+    const auto bytes =
+        std::span<const unsigned char>(static_cast<const unsigned char*>(ptr), entry.bytes);
     return std::ranges::all_of(bytes.subspan(entry.bytes - width),
-                               [expected](auto value) { return value == expected; });
+                               [expected](auto value) -> bool { return value == expected; });
 #else
     (void)handle;
     (void)ptr;
@@ -557,7 +554,7 @@ auto check_canary(const core_handle_t& handle, const void* ptr, std::size_t cana
 
 auto check_thread_token(const core_handle_t& handle, const void* owner_id) noexcept -> bool
 {
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (owner_id == nullptr)
     {
         return false;
@@ -582,8 +579,8 @@ auto check_thread_token(const core_handle_t& handle, const void* owner_id) noexc
 #endif
 }
 
-auto register_secret_range(core_handle_t& handle, const void* begin,
-                           const void* end) noexcept -> void
+auto register_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void
 {
     if (begin == nullptr || end == nullptr || ptr_addr(begin) >= ptr_addr(end))
     {
@@ -599,7 +596,7 @@ auto register_secret_range(core_handle_t& handle, const void* begin,
         checked_at(state.ranges, pos).end = last;
         return;
     }
-#if defined(MICRO_MEMORY_DEBUG)
+#ifdef MICRO_MEMORY_DEBUG
     if (pos > 0 && checked_at(state.ranges, pos - 1).end > first)
     {
         side_table_fatal("overlapping secret range registration");
@@ -608,8 +605,8 @@ auto register_secret_range(core_handle_t& handle, const void* begin,
     insert_range_at(state, pos, secret_range_t{.begin = first, .end = last});
 }
 
-auto unregister_secret_range(core_handle_t& handle, const void* begin,
-                             const void* end) noexcept -> void
+auto unregister_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
+    -> void
 {
     (void)end;
     if (begin == nullptr)
