@@ -697,8 +697,8 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
     return owner.active && owner.epoch == entry.owner_epoch;
 }
 
-[[nodiscard]] auto find_record(const core_state_t& state, const std::byte* ptr) noexcept
-    -> std::size_t
+[[nodiscard]] auto find_record(const core_state_t& state, const std::byte* ptr,
+                               std::size_t owner_index = kNoIndex) noexcept -> std::size_t
 {
     const std::size_t mask = state.arrays.records.capacity - 1;
     std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
@@ -709,7 +709,8 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
         {
             return kNoIndex;
         }
-        if (is_live_record(state, entry) && entry.ptr == ptr)
+        if (is_live_record(state, entry) && entry.ptr == ptr &&
+            (owner_index == kNoIndex || entry.owner_index == owner_index))
         {
             return slot;
         }
@@ -1253,6 +1254,7 @@ auto slab_alloc(core_state_t& state, std::size_t pool_index, std::size_t& out_of
     }
     std::size_t slab_index = pool.active_head;
     auto& slab = checked_at(state.arrays.slabs, slab_index);
+    const bool was_empty = slab.free_count == slab.slot_count;
     if (slab.secret)
     {
         bool found = false;
@@ -1284,7 +1286,12 @@ auto slab_alloc(core_state_t& state, std::size_t pool_index, std::size_t& out_of
     }
     slab.free_count -= 1;
     pool.free_slots -= 1;
-    checked_at(state.arrays.chunks, slab.chunk_index).layout.in_use += slab.slot_bytes;
+    auto& chunk = checked_at(state.arrays.chunks, slab.chunk_index);
+    if (was_empty)
+    {
+        chunk.layout.empty_slabs -= 1;
+    }
+    chunk.layout.in_use += slab.slot_bytes;
     state.counters.bytes_cached -= slab.slot_bytes;
     state.counters.bytes_in_use += slab.slot_bytes;
     if (slab.free_count == 0)
@@ -1369,8 +1376,9 @@ auto slab_free(core_state_t& state, std::size_t slab_index, std::byte* ptr, std:
         chunk.layout.empty_slabs += 1;
         if (chunk.layout.empty_slabs == chunk.layout.slab_count)
         {
-            detach_chunk(state, slab.chunk_index);
-            release_chunk(state, slab.chunk_index);
+            const std::size_t chunk_index = slab.chunk_index;
+            detach_chunk(state, chunk_index);
+            release_chunk(state, chunk_index);
         }
     }
     else
@@ -1667,20 +1675,47 @@ struct alloc_result_t
     bool secret = false;
 };
 
+[[nodiscard]] auto find_handler_segment(const core_state_t& state, const std::byte* ptr) noexcept
+    -> std::size_t
+{
+    for (std::size_t idx = 0; idx < state.arrays.handlers.used; ++idx)
+    {
+        const auto& entry = checked_at(state.arrays.handlers, idx);
+        if (entry.active && entry.ptr == ptr)
+        {
+            return idx;
+        }
+    }
+    return kNoIndex;
+}
+
 [[nodiscard]] auto store_handler_segment(core_state_t& state, core_handle_t& handle,
                                          const segment_t& seg, std::size_t alignment,
-                                         bool secret) noexcept -> bool
+                                         bool secret) noexcept -> std::size_t
 {
+    if (const std::size_t existing = find_handler_segment(state, seg.data); existing != kNoIndex)
+    {
+        auto& entry = checked_at(state.arrays.handlers, existing);
+        entry.live_records += 1;
+        if (secret && !entry.secret)
+        {
+            entry.secret = true;
+            side_table::register_secret_range(handle, seg.data,
+                                              const_byte_end(seg.data, entry.bytes));
+        }
+        return existing;
+    }
     if (!array_reserve<kInitialRecords / kInitialClasses>(state, state.arrays.handlers,
                                                           state.arrays.handlers.used + 1))
     {
-        return false;
+        return kNoIndex;
     }
     const std::size_t index = state.arrays.handlers.used;
     state.arrays.handlers.used += 1;
     checked_at(state.arrays.handlers, index) = handler_rec_t{.ptr = seg.data,
                                                              .bytes = seg.bytes,
                                                              .alignment = alignment,
+                                                             .live_records = 1,
                                                              .secret = secret,
                                                              .active = true,
                                                              .release = seg.release};
@@ -1691,7 +1726,7 @@ struct alloc_result_t
     {
         side_table::register_secret_range(handle, seg.data, const_byte_end(seg.data, seg.bytes));
     }
-    return true;
+    return index;
 }
 
 [[nodiscard]] auto invoke_handler(core_state_t& state, core_handle_t& handle, std::size_t bytes,
@@ -1708,9 +1743,10 @@ struct alloc_result_t
         return std::unexpected(outcome.error());
     }
     segment_t seg = *outcome;
+    bool shared = false;
     auto reject = [&](memory_error_t err) -> std::expected<void, memory_error_t>
     {
-        if (seg.release != nullptr && seg.data != nullptr)
+        if (!shared && seg.release != nullptr && seg.data != nullptr)
         {
             seg.release(seg);
         }
@@ -1725,29 +1761,37 @@ struct alloc_result_t
     {
         return reject(memory_error_t::alignment_unsupported);
     }
+    shared = find_handler_segment(state, seg.data) != kNoIndex;
     if (const auto budget_check = check_budgets(handle, seg.bytes); !budget_check.has_value())
     {
-        return reject(budget_check.error());
+        return shared ? std::unexpected(budget_check.error()) : reject(budget_check.error());
     }
-    if (const std::size_t accounted = total_accounted(state);
-        seg.bytes > state.config.max_rss_bytes ||
-        accounted > state.config.max_rss_bytes - seg.bytes)
+    if (!shared)
     {
-        return reject(memory_error_t::exhausted);
+        if (const std::size_t accounted = total_accounted(state);
+            seg.bytes > state.config.max_rss_bytes ||
+            accounted > state.config.max_rss_bytes - seg.bytes)
+        {
+            return reject(memory_error_t::exhausted);
+        }
+        // Charge heap before reserving handler metadata so metadata growth
+        // respects the same bytes_mmap + metadata_bytes + heap_bytes ceiling.
+        state.counters.heap_bytes += seg.bytes;
     }
-    // Charge heap before reserving handler metadata so metadata growth respects
-    // the same bytes_mmap + metadata_bytes + heap_bytes ceiling.
-    state.counters.heap_bytes += seg.bytes;
-    if (!store_handler_segment(state, handle, seg, alignment, secret))
+    const std::size_t handler_index = store_handler_segment(state, handle, seg, alignment, secret);
+    if (handler_index == kNoIndex)
     {
-        state.counters.heap_bytes -= seg.bytes;
+        if (!shared)
+        {
+            state.counters.heap_bytes -= seg.bytes;
+        }
         return reject(memory_error_t::exhausted);
     }
     update_peak(state);
     result.ptr = seg.data;
     result.path = path_t::handler;
     result.charged = seg.bytes;
-    result.handler_index = state.arrays.handlers.used - 1;
+    result.handler_index = handler_index;
     result.secret = secret;
     return {};
 }
@@ -2102,9 +2146,14 @@ auto release_resource(core_state_t& state, const record_t& rec, std::byte* ptr, 
     case path_t::handler:
     {
         auto& handler = checked_at(state.arrays.handlers, rec.handler_index);
+        if (handler.live_records > 1)
+        {
+            handler.live_records -= 1;
+            break;
+        }
         if (wipe)
         {
-            secure_zero(state, ptr, rec.charged);
+            secure_zero(state, ptr, handler.bytes);
         }
         segment_t seg{.data = ptr,
                       .bytes = handler.bytes,
@@ -2204,15 +2253,7 @@ auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t al
                  .path = result.path,
                  .secret = result.secret,
                  .occupied = true};
-    if (const std::size_t rec_slot = find_record(state, rec.ptr); rec_slot != kNoIndex)
-    {
-        checked_at(state.arrays.records, rec_slot) = rec;
-    }
-    else
-    {
-        (void)insert_record_entry(state, rec);
-    }
-    const std::size_t inserted = find_record(state, rec.ptr);
+    const std::size_t inserted = insert_record_entry(state, rec);
     if (inserted == kNoIndex)
     {
         release_resource(state, rec, result.ptr, result.secret);
@@ -2302,10 +2343,17 @@ auto core_deallocate_impl(core_handle_t& handle, std::byte* ptr,
     root_lock_t lock(*handle.root);
     core_state_t& state = *handle.root;
     flush_pending(handle);
-    const std::size_t rec_slot = find_record(state, ptr);
+    std::size_t rec_slot = find_record(state, ptr, handle.identity.owner_index);
     if (rec_slot == kNoIndex)
     {
-        return std::unexpected(classify_hot_pointer(state, handle, ptr));
+        if (const std::size_t foreign = find_record(state, ptr); foreign != kNoIndex)
+        {
+            rec_slot = foreign;
+        }
+        else
+        {
+            return std::unexpected(classify_hot_pointer(state, handle, ptr));
+        }
     }
     const record_t rec = checked_at(state.arrays.records, rec_slot);
     if (rec.owner_index != handle.identity.owner_index)

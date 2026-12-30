@@ -4307,34 +4307,20 @@ TEST(DetailCoreInvariants, CarveLargeChunkTooSmallAndDuplicateHandlerSegment)
                         .has_value());
         const auto first = detail::core_allocate(net, 1, 65536, false);
         ASSERT_TRUE(first.has_value());
-        // A second live allocation maps to the same handler buffer, exercising
-        // the existing-record replacement path. Debug reconciliation rejects
-        // the duplicate live pointer's self-linked owner record.
-#ifndef MICRO_MEMORY_DEBUG
+        // Two live allocations share one handler segment: refcounted records,
+        // single heap_bytes charge and single release on the last deallocation.
         const auto second = detail::core_allocate(net, 1, 65536, false);
         ASSERT_TRUE(second.has_value());
         EXPECT_EQ(*second, *first);
+        EXPECT_EQ(detail::core_stats(root.handle).heap_bytes, g_duplicate_handler_bytes.size());
         EXPECT_TRUE(detail::core_deallocate(net, *second, 1, 65536).has_value());
+        EXPECT_EQ(g_duplicate_handler_releases, 0u);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        EXPECT_TRUE(detail::core_deallocate(net, *first, 1, 65536).has_value());
+        EXPECT_EQ(g_duplicate_handler_releases, 1u);
+        EXPECT_EQ(detail::core_stats(root.handle).heap_bytes, 0u);
         EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
         detail::core_unregister(net);
-#else
-        EXPECT_DEATH(
-            {
-                detail_root_guard_t death_root(cfg);
-                auto& death_state = *death_root.handle.root;
-                death_state.config.max_rss_bytes = death_state.counters.metadata_bytes + (32 << 10);
-                detail::core_handle_t death_net{};
-                EXPECT_TRUE(detail::core_init_checked<thread_safe_t>(
-                                death_net, cfg, &death_net, "net", 0,
-                                detail::core_owner_kind_t::region, &death_root.handle)
-                                .has_value());
-                const auto p1 = detail::core_allocate(death_net, 1, 65536, false);
-                EXPECT_TRUE(p1.has_value());
-                (void)detail::core_allocate(death_net, 1, 65536, false);
-            },
-            ".*");
-        detail::core_unregister(net);
-#endif
     }
 }
 

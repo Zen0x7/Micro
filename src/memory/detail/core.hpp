@@ -250,6 +250,7 @@ struct handler_rec_t
     std::byte* ptr = nullptr;
     std::size_t bytes = 0;
     std::size_t alignment = 0;
+    std::size_t live_records = 0;
     bool secret = false;
     bool active = false;
     bool tombstone = false;
