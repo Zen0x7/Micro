@@ -310,7 +310,7 @@ template <class T, class Pred>
                                        const core_handle_t* owner_id) noexcept -> std::size_t
 {
     return probe_find(table, hash_word(ptr_addr(owner_id)),
-                      [owner_id](const id_entry_t& entry) noexcept
+                      [owner_id](const id_entry_t& entry) noexcept -> bool
                       { return entry.id == owner_id; });
 }
 
