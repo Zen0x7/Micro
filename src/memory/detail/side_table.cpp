@@ -95,27 +95,6 @@ class side_guard_t
     return capacity == 0 || (used + 1) * kPercent > capacity * kLoadPercent;
 }
 
-[[nodiscard]] auto find_id_slot(const mmap_array_t<id_entry_t>& table,
-                                const core_handle_t* owner_id) noexcept -> std::size_t
-{
-    const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(ptr_addr(owner_id)) & mask;
-    for (std::size_t step = 0; step < table.capacity; ++step)
-    {
-        const auto& entry = checked_at(table, slot);
-        if (!entry.active && !entry.tombstone)
-        {
-            return kNoIndex;
-        }
-        if (entry.active && entry.id == owner_id)
-        {
-            return slot;
-        }
-        slot = (slot + 1) & mask;
-    }
-    return kNoIndex;
-}
-
 // Open addressing with tombstone reuse: used counts active entries, and
 // unregistration decrements it when marking a tombstone, so tables never grow
 // with churn and never saturate with tombstones.
@@ -173,22 +152,9 @@ auto rehash_ids(core_state_t& state) noexcept -> bool
 [[nodiscard]] auto find_alloc_slot(const mmap_array_t<alloc_entry_t>& table,
                                    const std::byte* ptr) noexcept -> std::size_t
 {
-    const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
-    for (std::size_t step = 0; step < table.capacity; ++step)
-    {
-        const auto& entry = checked_at(table, slot);
-        if (!entry.active && !entry.tombstone)
-        {
-            return kNoIndex;
-        }
-        if (entry.active && entry.ptr == ptr)
-        {
-            return slot;
-        }
-        slot = (slot + 1) & mask;
-    }
-    return kNoIndex;
+    return probe_find(table, hash_word(ptr_addr(ptr)),
+                      [ptr](const alloc_entry_t& entry) noexcept -> bool
+                      { return entry.ptr == ptr; });
 }
 
 [[nodiscard]] auto insert_alloc_entry(mmap_array_t<alloc_entry_t>& table,
@@ -208,22 +174,9 @@ auto rehash_allocs(core_state_t& state) noexcept -> bool
 [[nodiscard]] auto find_canary_slot(const mmap_array_t<canary_entry_t>& table,
                                     const std::byte* ptr) noexcept -> std::size_t
 {
-    const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
-    for (std::size_t step = 0; step < table.capacity; ++step)
-    {
-        const auto& entry = checked_at(table, slot);
-        if (!entry.active && !entry.tombstone)
-        {
-            return kNoIndex;
-        }
-        if (entry.active && entry.ptr == ptr)
-        {
-            return slot;
-        }
-        slot = (slot + 1) & mask;
-    }
-    return kNoIndex;
+    return probe_find(table, hash_word(ptr_addr(ptr)),
+                      [ptr](const canary_entry_t& entry) noexcept -> bool
+                      { return entry.ptr == ptr; });
 }
 
 [[nodiscard]] auto insert_canary_entry(mmap_array_t<canary_entry_t>& table,
@@ -282,22 +235,9 @@ auto insert_range_at(core_state_t& state, std::size_t pos, const secret_range_t&
 [[nodiscard]] auto find_handler_slot(const mmap_array_t<handler_rec_t>& table,
                                      const std::byte* ptr) noexcept -> std::size_t
 {
-    const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
-    for (std::size_t step = 0; step < table.capacity; ++step)
-    {
-        const auto& entry = checked_at(table, slot);
-        if (!entry.active && !entry.tombstone)
-        {
-            return kNoIndex;
-        }
-        if (entry.active && entry.ptr == ptr)
-        {
-            return slot;
-        }
-        slot = (slot + 1) & mask;
-    }
-    return kNoIndex;
+    return probe_find(table, hash_word(ptr_addr(ptr)),
+                      [ptr](const handler_rec_t& entry) noexcept -> bool
+                      { return entry.ptr == ptr; });
 }
 
 [[nodiscard]] auto insert_handler_entry(mmap_array_t<handler_rec_t>& table,

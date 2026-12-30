@@ -284,6 +284,36 @@ struct id_entry_t
     bool tombstone = false;
 };
 
+template <class T, class Pred>
+[[nodiscard]] inline auto probe_find(const mmap_array_t<T>& table, std::size_t start,
+                                     Pred matches) noexcept -> std::size_t
+{
+    const std::size_t mask = table.capacity - 1;
+    std::size_t slot = start & mask;
+    for (std::size_t step = 0; step < table.capacity; ++step)
+    {
+        const auto& entry = checked_at(table, slot);
+        if (!entry.active && !entry.tombstone)
+        {
+            return kNoIndex;
+        }
+        if (entry.active && matches(entry))
+        {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return kNoIndex;
+}
+
+[[nodiscard]] inline auto find_id_slot(const mmap_array_t<id_entry_t>& table,
+                                       const core_handle_t* owner_id) noexcept -> std::size_t
+{
+    return probe_find(table, hash_word(ptr_addr(owner_id)),
+                      [owner_id](const id_entry_t& entry) noexcept -> bool
+                      { return entry.id == owner_id; });
+}
+
 struct alloc_entry_t
 {
     const core_handle_t* id = nullptr;
