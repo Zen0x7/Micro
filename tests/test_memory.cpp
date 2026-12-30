@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -76,6 +77,11 @@ template <class Policy, class Resource>
 auto anonymous_mappings() -> std::set<std::string>
 {
     std::set<std::string> result;
+    // Under some emulators (e.g. qemu-user on s390x) glibc's brk heap shows up
+    // as an unlabeled anonymous mapping that grows during the test and is not
+    // returned to the OS on free. Exclude only the mapping holding the current
+    // program break; every mmap-backed region stays under the L7 delta check.
+    const auto brk = reinterpret_cast<std::uintptr_t>(::sbrk(0));
     std::ifstream maps("/proc/self/maps");
     std::string line;
     while (std::getline(maps, line))
@@ -88,10 +94,27 @@ auto anonymous_mappings() -> std::set<std::string>
         std::string inode;
         std::string path;
         fields >> range >> perms >> offset >> dev >> inode >> path;
-        if (path.empty())
+        if (!path.empty())
         {
-            result.insert(range + ' ' + perms);
+            continue;
         }
+        if (brk != 0U)
+        {
+            const auto dash = range.find('-');
+            if (dash != std::string::npos)
+            {
+                std::uintptr_t begin = 0;
+                std::uintptr_t end = 0;
+                const auto b = std::from_chars(range.data(), range.data() + dash, begin, 16);
+                const auto e =
+                    std::from_chars(range.data() + dash + 1, range.data() + range.size(), end, 16);
+                if (b.ec == std::errc{} && e.ec == std::errc{} && brk > begin && brk <= end)
+                {
+                    continue;
+                }
+            }
+        }
+        result.insert(range + ' ' + perms);
     }
     return result;
 }
