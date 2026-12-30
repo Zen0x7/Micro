@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#include "../src/memory/detail/core.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -14,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <memory_resource>
+#include <micro/memory/detail/side_table.hpp>
 #include <micro/memory/detail/storage.hpp>
 #include <micro/memory/helpers.hpp>
 #include <micro/memory/process_memory.hpp>
@@ -33,10 +36,6 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
-
-#if defined(MICRO_MEMORY_DEBUG)
-#include "../src/memory/detail/core.hpp"
-#endif
 
 namespace micro::memory::invariants
 {
@@ -258,6 +257,27 @@ auto supplying_handler(std::size_t want, std::size_t alignment, std::size_t budg
 
 auto spsc_noop_release(segment_t& seg) noexcept -> void
 {
+    seg.data = nullptr;
+}
+
+alignas(65536) std::array<std::byte, 64 << 10> g_churn_handler_bytes{};
+std::size_t g_churn_handler_calls = 0;
+
+auto churn_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    constexpr std::size_t kSegmentBytes = 64;
+    const std::size_t idx = g_churn_handler_calls++;
+    std::byte* data = g_churn_handler_bytes.data() + (idx * kSegmentBytes);
+    return segment_t{data, kSegmentBytes, kSegmentBytes, segment_origin_t::handler_supplied,
+                     &spsc_noop_release};
+}
+
+std::size_t g_detail_handler_releases = 0;
+
+auto detail_handler_release(segment_t& seg) noexcept -> void
+{
+    ++g_detail_handler_releases;
     seg.data = nullptr;
 }
 
@@ -2689,6 +2709,213 @@ TEST(RecoveryInvariants, ClampedChunkGrowthAndBumpCacheEviction)
         EXPECT_TRUE(root.try_deallocate(p, 4096, 4096).has_value());
     }
     expect_reconciled(root);
+}
+
+namespace
+{
+
+struct detail_root_guard_t
+{
+    detail::core_handle_t handle{};
+
+    explicit detail_root_guard_t(const memory_config_t& cfg) noexcept
+    {
+        const bool ok = detail::core_init<thread_safe_t>(handle, cfg, &handle, "side-table-root", 0,
+                                                         detail::core_owner_kind_t::root, nullptr);
+        EXPECT_TRUE(ok);
+    }
+
+    ~detail_root_guard_t() noexcept
+    {
+        if (handle.root != nullptr)
+        {
+            detail::core_shutdown(handle);
+        }
+    }
+
+    detail_root_guard_t(const detail_root_guard_t&) = delete;
+    auto operator=(const detail_root_guard_t&) -> detail_root_guard_t& = delete;
+};
+
+} // namespace
+
+TEST(DetailSideTableInvariants, ResourceRegistrationRehashAndTombstoneReuse)
+{
+    std::vector<detail::core_handle_t> owners(512);
+    std::array<detail::core_handle_t*, 32> by_slot{};
+    for (auto& owner : owners)
+    {
+        constexpr std::size_t kInitialIdCapacity = 32;
+        const std::size_t slot =
+            detail::hash_word(detail::ptr_addr(&owner)) & (kInitialIdCapacity - 1);
+        if (by_slot[slot] == nullptr)
+        {
+            by_slot[slot] = &owner;
+        }
+    }
+    ASSERT_TRUE(std::ranges::all_of(by_slot, [](const auto* p) { return p != nullptr; }));
+
+    detail_root_guard_t root(small_config());
+    auto& handle = root.handle;
+    detail::side_table::register_resource(handle, nullptr, 0);
+    detail::side_table::unregister_resource(handle, nullptr);
+
+    // 21 active owners plus 11 tombstones occupy all 32 slots without crossing
+    // the 70% growth threshold, so the next insert must reuse a tombstone.
+    for (std::size_t slot = 0; slot < 21; ++slot)
+    {
+        detail::side_table::register_resource(handle, by_slot[slot], 0);
+    }
+    for (std::size_t slot = 21; slot < by_slot.size(); ++slot)
+    {
+        detail::side_table::register_resource(handle, by_slot[slot], 0);
+        detail::side_table::unregister_resource(handle, by_slot[slot]);
+    }
+    EXPECT_TRUE(detail::side_table::check_thread_token(handle, by_slot[0]));
+    detail::side_table::check_thread_token(handle, nullptr);
+
+    // Re-registering a live owner refreshes its owner index.
+    detail::side_table::register_resource(handle, by_slot[0], 1);
+    EXPECT_TRUE(detail::side_table::check_thread_token(handle, by_slot[0]));
+
+    detail::core_handle_t extra{};
+    detail::side_table::register_resource(handle, &extra, 0);
+    EXPECT_TRUE(detail::side_table::check_thread_token(handle, &extra));
+
+    // Exceeding the load factor grows and rehashes the id_map.
+    std::vector<detail::core_handle_t> more(100);
+    for (auto& owner : more)
+    {
+        detail::side_table::register_resource(handle, &owner, 0);
+    }
+    for (auto& owner : more)
+    {
+        detail::side_table::unregister_resource(handle, &owner);
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+}
+
+TEST(DetailSideTableInvariants, AllocationCanaryAndSecretRangeOrdering)
+{
+    detail_root_guard_t root(small_config());
+    auto& handle = root.handle;
+    std::array<std::byte, 512> storage{};
+    storage.fill(std::byte{0x5A});
+    detail::core_handle_t owner{};
+
+    EXPECT_FALSE(detail::side_table::query_allocation(handle, nullptr, nullptr).has_value());
+    detail::side_table::register_allocation(
+        handle, &owner, storage.data(),
+        detail::side_table::allocation_registration_t{
+            .bytes = 64, .alignment = 16, .secret = false, .epoch = 7, .canary = 0x5A});
+#ifdef MICRO_MEMORY_DEBUG
+    const auto info = detail::side_table::query_allocation(handle, &owner, storage.data());
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->epoch, 7u);
+    EXPECT_EQ(info->canary, 0x5Au);
+    EXPECT_FALSE(info->secret);
+#else
+    EXPECT_FALSE(detail::side_table::query_allocation(handle, &owner, storage.data()).has_value());
+#endif
+    detail::side_table::unregister_allocation(handle, &owner, storage.data());
+    EXPECT_FALSE(detail::side_table::query_allocation(handle, &owner, storage.data()).has_value());
+
+    detail::side_table::register_canary(handle, {nullptr, 0, 0});
+    detail::side_table::check_canary(handle, nullptr, 0);
+    detail::side_table::register_canary(
+        handle, detail::side_table::canary_registration_t{
+                    .ptr = storage.data(), .bytes = sizeof(std::size_t), .canary = 0x5A});
+    EXPECT_TRUE(detail::side_table::check_canary(handle, storage.data(), 0x5A));
+
+    auto* base = storage.data();
+    detail::side_table::register_secret_range(handle, nullptr, base + 16);
+    detail::side_table::register_secret_range(handle, base + 16, nullptr);
+    detail::side_table::register_secret_range(handle, base + 64, base + 64);
+    detail::side_table::register_secret_range(handle, base + 256, base + 320);
+    detail::side_table::register_secret_range(handle, base + 128, base + 192);
+    detail::side_table::register_secret_range(handle, base + 384, base + 448);
+    detail::side_table::register_secret_range(handle, base, base + 64);
+
+    EXPECT_TRUE(detail::side_table::is_secret_range(handle, base + 10));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 100));
+    EXPECT_TRUE(detail::side_table::is_secret_range(handle, base + 150));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 200));
+    EXPECT_TRUE(detail::side_table::is_secret_range(handle, base + 400));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 500));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, nullptr));
+
+    // Re-registering the same begin extends its end without duplicating it.
+    detail::side_table::register_secret_range(handle, base + 128, base + 200);
+    EXPECT_TRUE(detail::side_table::is_secret_range(handle, base + 195));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 210));
+
+    detail::side_table::unregister_secret_range(handle, nullptr, nullptr);
+    detail::side_table::unregister_secret_range(handle, base + 128, base + 200);
+    detail::side_table::unregister_secret_range(handle, base, base + 64);
+    detail::side_table::unregister_secret_range(handle, base + 256, base + 320);
+    detail::side_table::unregister_secret_range(handle, base + 384, base + 448);
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 10));
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, base + 150));
+
+    g_detail_handler_releases = 0;
+    detail::side_table::register_handler_segment(
+        handle, detail::side_table::handler_segment_registration_t{
+                    .ptr = nullptr, .bytes = 0, .release = &detail_handler_release});
+    detail::side_table::unregister_handler_segment(handle, nullptr);
+    segment_t empty_seg{};
+    detail::side_table::release_handler_segment(handle, empty_seg);
+
+    detail::side_table::register_handler_segment(
+        handle, detail::side_table::handler_segment_registration_t{
+                    .ptr = base, .bytes = 64, .release = &detail_handler_release});
+    detail::side_table::register_handler_segment(
+        handle, detail::side_table::handler_segment_registration_t{
+                    .ptr = base, .bytes = 128, .release = &detail_handler_release});
+    segment_t seg{.data = base,
+                  .bytes = 128,
+                  .alignment = 16,
+                  .origin = segment_origin_t::handler_supplied,
+                  .release = &detail_handler_release};
+    detail::side_table::release_handler_segment(handle, seg);
+    EXPECT_EQ(g_detail_handler_releases, 1u);
+    EXPECT_EQ(seg.data, nullptr);
+}
+
+TEST(SideTableInvariants, HandlerChurnReusesTombstonesAndShutdownReleases)
+{
+    g_churn_handler_calls = 0;
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &churn_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+
+    // Keep one segment live while churning others so the side handler table
+    // saturates with active entries and tombstones at its initial capacity.
+    const auto keeper = root.try_allocate(1 << 20, 64);
+    ASSERT_TRUE(keeper.has_value());
+    for (std::size_t i = 0; i < 300; ++i)
+    {
+        const auto r = root.try_allocate(1 << 20, 64);
+        ASSERT_TRUE(r.has_value()) << "err=" << static_cast<int>(r.error()) << " i=" << i;
+        EXPECT_TRUE(root.try_deallocate(*r, 64, 64).has_value());
+    }
+    EXPECT_EQ(g_churn_handler_calls, 301u);
+    EXPECT_TRUE(root.try_deallocate(*keeper, 64, 64).has_value());
+    expect_reconciled(root);
+
+    // A handler segment without a release callback stays live until shutdown,
+    // which releases it through the side table.
+    memory_config_t null_cfg = small_config();
+    null_cfg.max_rss_bytes = 256 << 10;
+    null_cfg.on_exhausted = &no_release_handler;
+    g_no_release_enabled = true;
+    {
+        process_memory_t<thread_safe_t> null_root(null_cfg);
+        const auto live = null_root.try_allocate(512 << 10, 65536);
+        ASSERT_TRUE(live.has_value()) << "err=" << static_cast<int>(live.error());
+        EXPECT_EQ(live.value(), g_static_handler_bytes.data());
+    }
+    g_no_release_enabled = false;
 }
 
 } // namespace micro::memory::invariants

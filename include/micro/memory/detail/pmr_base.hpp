@@ -51,14 +51,14 @@ class pmr_resource_base : public std::pmr::memory_resource
     // standard virtual functions whose signature mandates void*. The entire
     // framework uses std::byte*; the conversion happens only at this boundary.
     auto do_allocate(std::size_t bytes, std::size_t alignment)
-        -> decltype(std::declval<std::pmr::memory_resource&>().allocate(
-            std::size_t{0}, alignof(std::max_align_t))) override // NOSONAR
+        -> decltype(std::declval<std::pmr::memory_resource&>().allocate( // NOSONAR
+            std::size_t{0}, alignof(std::max_align_t))) override
     {
         return dispatch_.allocate(this, bytes, alignment);
     }
 
-    auto do_deallocate(decltype(std::declval<std::pmr::memory_resource&>().allocate(
-                           std::size_t{0}, alignof(std::max_align_t))) ptr, // NOSONAR
+    auto do_deallocate(decltype(std::declval<std::pmr::memory_resource&>().allocate( // NOSONAR
+                           std::size_t{0}, alignof(std::max_align_t))) ptr,
                        std::size_t bytes, std::size_t alignment) -> void override
     {
         dispatch_.deallocate(this, static_cast<std::byte*>(ptr), bytes, alignment);
