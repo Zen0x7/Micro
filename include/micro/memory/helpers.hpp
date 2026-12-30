@@ -151,8 +151,9 @@ template <class P> auto resource_deleter::operator()(P* ptr) const noexcept -> v
     {
         return;
     }
-    const auto result =
-        detail::try_deallocate(*res_, std::bit_cast<std::byte*>(ptr), bytes_, alignment_);
+    ptr->~P();
+    const auto result = detail::try_deallocate(
+        *res_, std::as_writable_bytes(std::span{ptr, 1}).data(), bytes_, alignment_);
     if (!result.has_value())
     {
         std::abort();
@@ -186,7 +187,7 @@ auto allocate_unique_impl(Resource& res,
         return std::unexpected(result.error());
     }
     allocation_guard guard(&res, *result, sizeof(T), alignof(T));
-    T* obj = std::construct_at(std::bit_cast<T*>(*result), std::forward<Args>(args)...);
+    T* obj = ::new (static_cast<void*>(*result)) T(std::forward<Args>(args)...);
     guard.release();
     return std::unique_ptr<T, resource_deleter>(obj, resource_deleter(res, sizeof(T), alignof(T)));
 }
