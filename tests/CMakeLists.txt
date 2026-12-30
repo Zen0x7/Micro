@@ -49,7 +49,10 @@ function(micro_add_test_target _name)
   endif()
 endfunction()
 
-micro_add_test_target(micro_tests test_version.cpp test_memory.cpp)
+micro_add_test_target(micro_tests fault_injection.cpp test_version.cpp test_memory.cpp)
+target_link_options(micro_tests PRIVATE
+  $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=mmap>
+)
 
 # Annex §5: TSan on arm64 fails in gtest_discover_tests even natively.
 if(MICRO_TSAN AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")

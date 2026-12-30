@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "../src/memory/detail/core.hpp"
+#include "fault_injection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2916,6 +2917,403 @@ TEST(SideTableInvariants, HandlerChurnReusesTombstonesAndShutdownReleases)
         EXPECT_EQ(live.value(), g_static_handler_bytes.data());
     }
     g_no_release_enabled = false;
+}
+
+namespace
+{
+
+class fault_guard_t
+{
+  public:
+    explicit fault_guard_t(std::size_t fail_after) noexcept
+    {
+        fault_arm_after(fail_after);
+    }
+
+    ~fault_guard_t() noexcept
+    {
+        fault_disarm();
+    }
+
+    fault_guard_t(const fault_guard_t&) = delete;
+    auto operator=(const fault_guard_t&) -> fault_guard_t& = delete;
+};
+
+alignas(65536) std::array<std::byte, 256 << 10> g_oversized_handler_bytes{};
+std::size_t g_oversized_handler_releases = 0;
+std::size_t g_oversized_handler_budget_left = 0;
+bool g_oversized_handler_enabled = false;
+
+auto oversized_handler_release(segment_t& seg) noexcept -> void
+{
+    ++g_oversized_handler_releases;
+    seg.data = nullptr;
+}
+
+auto oversized_handler(std::size_t want, std::size_t alignment, std::size_t budget_left) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    g_oversized_handler_budget_left = budget_left;
+    if (!g_oversized_handler_enabled)
+    {
+        return std::unexpected(memory_error_t::exhausted);
+    }
+    return segment_t{g_oversized_handler_bytes.data(), want + (64 << 10), alignment,
+                     segment_origin_t::handler_supplied, &oversized_handler_release};
+}
+
+} // namespace
+
+TEST(FaultInjectionInvariants, CoreInitSweepsEveryMmapFailurePoint)
+{
+    const memory_config_t cfg = small_config();
+    detail::core_handle_t handle{};
+    std::size_t init_mmaps = 0;
+    for (std::size_t fail_at = 0;; ++fail_at)
+    {
+        ASSERT_LT(fail_at, 128u) << "core_init consumed unexpected number of mmaps";
+        handle = detail::core_handle_t{};
+        {
+            const fault_guard_t guard(fail_at);
+            const auto r = detail::core_init_checked<thread_safe_t>(
+                handle, cfg, &handle, std::string_view{}, 0, detail::core_owner_kind_t::root,
+                nullptr);
+            if (r.has_value())
+            {
+                EXPECT_EQ(fault_mmap_calls(), fail_at);
+                init_mmaps = fail_at;
+                break;
+            }
+            EXPECT_GE(fault_mmap_calls(), fail_at + 1u);
+            EXPECT_EQ(r.error(), memory_error_t::exhausted);
+            EXPECT_EQ(handle.root, nullptr);
+            EXPECT_FALSE(handle.initialized);
+        }
+    }
+    EXPECT_GE(init_mmaps, 20u);
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+    detail::core_shutdown(handle);
+}
+
+TEST(FaultInjectionInvariants, CoreInitBoolReportsMmapFailure)
+{
+    detail::core_handle_t handle{};
+    {
+        const fault_guard_t guard(0);
+        EXPECT_FALSE(detail::core_init<thread_safe_t>(handle, small_config(), &handle,
+                                                      std::string_view{}, 0,
+                                                      detail::core_owner_kind_t::root, nullptr));
+        EXPECT_EQ(handle.root, nullptr);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+    }
+    EXPECT_TRUE(detail::core_init<thread_safe_t>(handle, small_config(), &handle,
+                                                 std::string_view{}, 0,
+                                                 detail::core_owner_kind_t::root, nullptr));
+    detail::core_shutdown(handle);
+}
+
+TEST(FaultInjectionInvariants, FallibleTryAllocateSweepsMmapFailures)
+{
+    for (std::size_t fail_at = 0; fail_at < 5; ++fail_at)
+    {
+        memory_config_t cfg = small_config();
+        cfg.max_rss_bytes = 4 << 20;
+        cfg.on_exhausted = &default_exhaustion_handler;
+        process_memory_t<thread_safe_t> root(cfg);
+        auto& net = root.region("network", budget_t{2 << 20});
+        const memory_stats_t before = root.stats();
+
+        std::expected<std::byte*, memory_error_t> r = std::unexpected(memory_error_t::exhausted);
+        {
+            const fault_guard_t guard(fail_at);
+            r = net.try_allocate(32 << 10, 64);
+            if (r)
+            {
+                EXPECT_LE(fault_mmap_calls(), fail_at);
+            }
+            else
+            {
+                EXPECT_TRUE(is_budget_error(r.error()));
+                EXPECT_GE(fault_mmap_calls(), fail_at + 1u);
+                EXPECT_EQ(root.stats().total_resident, before.total_resident)
+                    << "X2: partial state after mmap failure at " << fail_at;
+            }
+        }
+        expect_reconciled(root);
+        EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+        if (!r)
+        {
+            const auto retry = net.try_allocate(32 << 10, 64);
+            ASSERT_TRUE(retry.has_value()) << "err=" << static_cast<int>(retry.error());
+            expect_aligned(*retry, 64);
+            expect_reconciled(root);
+        }
+    }
+}
+
+TEST(FaultInjectionInvariants, FalliblePathsAcrossChunkDedicatedAndBumpMmap)
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 4 << 20;
+    cfg.on_exhausted = &default_exhaustion_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{2 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{1 << 20});
+
+    // Slab path: first chunk acquisition requires mmap.
+    {
+        const memory_stats_t before = root.stats();
+        const fault_guard_t guard(0);
+        expect_error(net.try_allocate(64, 16), memory_error_t::exhausted);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+        EXPECT_EQ(root.stats().total_resident, before.total_resident);
+    }
+    expect_reconciled(root);
+
+    // Dedicated mapping path (huge, sector of size > large_pool_max).
+    {
+        const memory_stats_t before = root.stats();
+        const fault_guard_t guard(0);
+        expect_error(net.try_allocate(128 << 10, 4096), memory_error_t::exhausted);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+        EXPECT_EQ(root.stats().total_resident, before.total_resident);
+    }
+    expect_reconciled(root);
+
+    // Scope bump-chain chunk acquisition.
+    {
+        const memory_stats_t before = root.stats();
+        const fault_guard_t guard(0);
+        expect_error(try_alloc(scope, 16 << 10, 16), memory_error_t::exhausted);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+        EXPECT_EQ(root.stats().total_resident, before.total_resident);
+    }
+    expect_reconciled(root);
+
+    const auto ok = net.try_allocate(128 << 10, 4096);
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_TRUE(net.try_deallocate(*ok, 128 << 10, 4096).has_value());
+    expect_reconciled(root);
+}
+
+TEST(FaultInjectionInvariants, HandlerSuppliedSegmentSucceedsUnderInjectedMmapFailure)
+{
+    reset_handler_probe();
+    g_handler_supply_enabled = true;
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 512 << 10;
+    cfg.on_exhausted = &supplying_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+
+    constexpr std::size_t kBytes = 64 << 10;
+    constexpr std::size_t kAlignment = 8192;
+    const std::size_t releases_before = g_handler_releases;
+    {
+        const fault_guard_t guard(0);
+        const auto r = net.try_allocate(kBytes, kAlignment);
+        ASSERT_TRUE(r.has_value()) << "err=" << static_cast<int>(r.error());
+        EXPECT_GE(fault_mmap_calls(), 1u);
+        EXPECT_GE(g_handler_calls, 1u);
+        expect_aligned(*r, kAlignment);
+        EXPECT_GE(root.stats().heap_bytes, kBytes);
+        EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+        expect_reconciled(root);
+        EXPECT_TRUE(net.try_deallocate(*r, kBytes, kAlignment).has_value());
+    }
+    EXPECT_EQ(g_handler_releases, releases_before + 1u);
+    EXPECT_EQ(root.stats().heap_bytes, 0u);
+    expect_reconciled(root);
+}
+
+TEST(FaultInjectionInvariants, HandlerSuppliedSegmentRejectedByCeilingUnderInjectedMmapFailure)
+{
+    g_oversized_handler_releases = 0;
+    g_oversized_handler_enabled = false;
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &oversized_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+
+    // Leave headroom in [128 KiB, 192 KiB): the mmap of a 128 KiB request is
+    // ceiling-admissible, while the handler's 192 KiB segment is not.
+    auto headroom = [&]() noexcept -> std::size_t
+    {
+        (void)net.try_allocate(1 << 20, 64); // probe exact headroom
+        return g_oversized_handler_budget_left;
+    };
+    std::vector<std::byte*> fill;
+    while (headroom() >= 192 << 10)
+    {
+        const auto f = net.try_allocate(4096, 4096);
+        ASSERT_TRUE(f.has_value());
+        fill.push_back(*f);
+    }
+    const std::size_t left = headroom();
+    ASSERT_GE(left, 128 << 10);
+    ASSERT_LT(left, 192 << 10);
+
+    g_oversized_handler_enabled = true;
+    {
+        const fault_guard_t guard(0);
+        expect_error(net.try_allocate(128 << 10, 64), memory_error_t::exhausted);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+        EXPECT_EQ(g_oversized_handler_releases, 1u);
+    }
+    EXPECT_EQ(root.stats().heap_bytes, 0u);
+    EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    expect_reconciled(root);
+
+    for (std::byte* p : fill)
+    {
+        EXPECT_TRUE(net.try_deallocate(p, 4096, 4096).has_value());
+    }
+    expect_reconciled(root);
+}
+
+TEST(FaultInjectionInvariants, ChildInitReportsOwnerArrayGrowthFailure)
+{
+    detail_root_guard_t root(small_config());
+    const memory_config_t cfg = small_config();
+    std::vector<detail::core_handle_t> children(7);
+    for (auto& child : children)
+    {
+        ASSERT_TRUE(detail::core_init_checked<thread_safe_t>(child, cfg, &child, "child", 0,
+                                                             detail::core_owner_kind_t::region,
+                                                             &root.handle)
+                        .has_value());
+    }
+    {
+        detail::core_handle_t overflow{};
+        const fault_guard_t guard(0);
+        const auto r = detail::core_init_checked<thread_safe_t>(
+            overflow, cfg, &overflow, "overflow", 0, detail::core_owner_kind_t::region,
+            &root.handle);
+        expect_error(r, memory_error_t::exhausted);
+        EXPECT_GE(fault_mmap_calls(), 1u);
+    }
+    for (auto& child : children)
+    {
+        detail::core_unregister(child);
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+}
+
+TEST(FaultInjectionInvariants, HandlerSegmentMetadataMmapFailureIsRejected)
+{
+    reset_handler_probe();
+    g_handler_supply_enabled = false;
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &supplying_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+
+    auto headroom = [&]() noexcept -> std::size_t
+    {
+        g_handler_supply_enabled = false;
+        reset_handler_probe();
+        (void)net.try_allocate(1 << 20, 64); // probe exact headroom
+        return g_handler_budget_left;
+    };
+    std::vector<std::byte*> fill;
+    while (headroom() >= 128 << 10)
+    {
+        const auto f = net.try_allocate(4096, 4096);
+        ASSERT_TRUE(f.has_value());
+        fill.push_back(*f);
+    }
+    ASSERT_GE(headroom(), 64 << 10);
+
+    // A 1-byte / 256 KiB-aligned request cannot be mapped from the remaining
+    // headroom, so the handler supplies it. Four such segments saturate both
+    // the core handler array (capacity 4) and the side handler table (8).
+    constexpr std::size_t kAlign = 256 << 10;
+    g_handler_supply_enabled = true;
+    std::vector<std::byte*> live;
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        const auto r = net.try_allocate(1, kAlign);
+        ASSERT_TRUE(r.has_value()) << "err=" << static_cast<int>(r.error());
+        expect_aligned(*r, kAlign);
+        live.push_back(*r);
+    }
+    const std::size_t releases_before = g_handler_releases;
+    const std::size_t heap_before = root.stats().heap_bytes;
+    {
+        const fault_guard_t guard(0);
+        expect_error(net.try_allocate(1, kAlign), memory_error_t::exhausted);
+        EXPECT_EQ(fault_mmap_calls(), 1u);
+        EXPECT_EQ(g_handler_releases, releases_before + 1u);
+        EXPECT_EQ(root.stats().heap_bytes, heap_before);
+    }
+    for (std::byte* p : live)
+    {
+        EXPECT_TRUE(net.try_deallocate(p, 1, kAlign).has_value());
+    }
+    for (std::byte* p : fill)
+    {
+        EXPECT_TRUE(net.try_deallocate(p, 4096, 4096).has_value());
+    }
+    EXPECT_EQ(root.stats().heap_bytes, 0u);
+    expect_reconciled(root);
+}
+
+TEST(FaultInjectionInvariants, RootConstructorAndRegionAbortOnMmapFailure)
+{
+    EXPECT_DEATH(
+        {
+            const fault_guard_t guard(0);
+            process_memory_t<thread_safe_t> root(small_config());
+            (void)root.stats();
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            const fault_guard_t guard(1);
+            process_memory_t<thread_safe_t> root(small_config());
+            (void)root.stats();
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(small_config());
+            const fault_guard_t guard(0);
+            (void)root.region("network", budget_t{1 << 20});
+        },
+        ".*");
+}
+
+TEST(FaultInjectionInvariants, SideTableFatalOnMmapFailure)
+{
+    // Secret-range array grows on the 9th distinct registration.
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            const fault_guard_t guard(0);
+            std::vector<std::byte> storage(4096);
+            for (std::size_t i = 0; i < 16; ++i)
+            {
+                detail::side_table::register_secret_range(root.handle, storage.data() + (i * 64),
+                                                          storage.data() + (i * 64) + 32);
+            }
+        },
+        "side-table mmap failure: secret range registration");
+
+    // Resource id_map rehashes once 11 entries are active.
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            const fault_guard_t guard(0);
+            std::vector<detail::core_handle_t> owners(16);
+            for (auto& owner : owners)
+            {
+                detail::side_table::register_resource(root.handle, &owner, 0);
+            }
+        },
+        "side-table mmap failure: resource registration");
 }
 
 } // namespace micro::memory::invariants
