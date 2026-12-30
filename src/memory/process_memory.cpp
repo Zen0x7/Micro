@@ -225,15 +225,15 @@ auto process_memory_t<Policy>::debug_counters() const noexcept -> detail::core_d
 #endif
 
 template <class Policy>
-auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
+auto process_memory_t<Policy>::try_allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
     return detail::core_allocate(detail::core_handle_of(storage_), bytes, alignment, false);
 }
 
 template <class Policy>
-auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
-                                        secret_t secret) noexcept
+auto process_memory_t<Policy>::try_allocate(std::size_t bytes, std::size_t alignment,
+                                            secret_t secret) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
     (void)secret;
@@ -241,8 +241,8 @@ auto process_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment
 }
 
 template <class Policy>
-auto process_memory_t<Policy>::deallocate(std::byte* ptr, std::size_t bytes,
-                                          std::size_t alignment) noexcept
+auto process_memory_t<Policy>::try_deallocate(std::byte* ptr, std::size_t bytes,
+                                              std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
     return detail::core_deallocate(detail::core_handle_of(storage_), ptr, bytes, alignment);

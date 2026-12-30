@@ -3095,6 +3095,30 @@ auto core_unregister(core_handle_t& handle) noexcept -> void
     core_unregister_impl(handle);
 }
 
+auto cleanup_thread_handle(core_handle_t& handle) noexcept -> void
+{
+    core_unregister(handle);
+}
+
+auto cleanup_scope_handle(core_handle_t& handle) noexcept -> void
+{
+    if (!handle.initialized)
+    {
+        return;
+    }
+#ifdef MICRO_MEMORY_DEBUG
+    if (!core_check_parent_epoch(handle))
+    {
+        std::abort();
+    }
+#endif
+    if (!core_scope_reset(handle).has_value())
+    {
+        std::abort();
+    }
+    core_unregister(handle);
+}
+
 [[nodiscard]] auto try_hot_allocate(core_handle_t& handle, std::size_t bytes,
                                     std::size_t alignment) noexcept -> std::byte*
 {

@@ -47,17 +47,16 @@ class pmr_resource_base : public std::pmr::memory_resource
     auto operator=(pmr_resource_base&&) -> pmr_resource_base& = default;
 
   private:
-    // The virtual std::pmr::memory_resource boundary is fixed by the standard
-    // library; derive the inherited pointer type from its public interface.
-    using pmr_pointer_t = decltype(std::declval<std::pmr::memory_resource&>().allocate(
-        std::size_t{0}, alignof(std::max_align_t)));
-
-    auto do_allocate(std::size_t bytes, std::size_t alignment) -> pmr_pointer_t override
+    auto do_allocate(std::size_t bytes, std::size_t alignment)
+        -> decltype(std::declval<std::pmr::memory_resource&>().allocate(
+            std::size_t{0}, alignof(std::max_align_t))) override
     {
-        return static_cast<pmr_pointer_t>(dispatch_.allocate(this, bytes, alignment));
+        return dispatch_.allocate(this, bytes, alignment);
     }
 
-    auto do_deallocate(pmr_pointer_t ptr, std::size_t bytes, std::size_t alignment) -> void override
+    auto do_deallocate(decltype(std::declval<std::pmr::memory_resource&>().allocate(
+                           std::size_t{0}, alignof(std::max_align_t))) ptr,
+                       std::size_t bytes, std::size_t alignment) -> void override
     {
         dispatch_.deallocate(this, static_cast<std::byte*>(ptr), bytes, alignment);
     }
@@ -79,7 +78,7 @@ template <class Derived> struct pmr_dispatch_impl
         -> std::byte*
     {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-        const auto result = static_cast<Derived*>(self)->allocate(bytes, alignment);
+        const auto result = static_cast<Derived*>(self)->try_allocate(bytes, alignment);
         if (!result)
         {
             std::abort();
@@ -91,7 +90,7 @@ template <class Derived> struct pmr_dispatch_impl
                            std::size_t alignment) noexcept -> void
     {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-        if (!static_cast<Derived*>(self)->deallocate(ptr, bytes, alignment))
+        if (!static_cast<Derived*>(self)->try_deallocate(ptr, bytes, alignment))
         {
             std::abort();
         }

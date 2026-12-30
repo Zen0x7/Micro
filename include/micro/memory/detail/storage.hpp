@@ -126,26 +126,28 @@ static_assert(std::is_trivially_destructible_v<core_handle_t>);
 static_assert(std::is_trivially_copyable_v<core_handle_t>);
 
 auto core_rebind(core_handle_t& handle, const core_handle_t* new_id) noexcept -> void;
+auto cleanup_thread_handle(core_handle_t& handle) noexcept -> void;
+auto cleanup_scope_handle(core_handle_t& handle) noexcept -> void;
 
-// Non-template owner of a resource handle. Its destructor releases the handle
-// and its move constructor rebinds the handle to the new resource address, so
-// class templates that hold it need neither a custom move constructor nor a
-// custom virtual destructor.
-class handle_guard_t
+enum class guard_kind_t : std::uint8_t
+{
+    thread,
+    scope
+};
+
+// Owner of a resource handle, specialized at compile time by cleanup kind. Its
+// destructor releases the handle and its move constructor rebinds the handle to
+// the new resource address, so class templates that hold it need neither a
+// custom move constructor nor a custom virtual destructor.
+template <guard_kind_t Kind> class handle_guard_t
 {
   public:
-    using cleanup_fn_t = auto (*)(core_handle_t& handle) noexcept -> void;
-
-    explicit handle_guard_t(cleanup_fn_t cleanup) noexcept : cleanup_(cleanup)
-    {
-    }
+    handle_guard_t() noexcept = default;
 
     handle_guard_t(const handle_guard_t&) = delete;
     auto operator=(const handle_guard_t&) -> handle_guard_t& = delete;
-    handle_guard_t(handle_guard_t&& other) noexcept
-        : cleanup_(other.cleanup_), handle_(other.handle_)
+    handle_guard_t(handle_guard_t&& other) noexcept : handle_(other.handle_)
     {
-        other.cleanup_ = nullptr;
         other.handle_ = core_handle_t{};
         if (handle_.initialized)
         {
@@ -156,9 +158,13 @@ class handle_guard_t
 
     ~handle_guard_t() noexcept
     {
-        if (cleanup_ != nullptr)
+        if constexpr (Kind == guard_kind_t::thread)
         {
-            cleanup_(handle_);
+            cleanup_thread_handle(handle_);
+        }
+        else
+        {
+            cleanup_scope_handle(handle_);
         }
     }
 
@@ -179,7 +185,6 @@ class handle_guard_t
     }
 
   private:
-    cleanup_fn_t cleanup_;
     alignas(std::max_align_t) core_handle_t handle_{};
 };
 

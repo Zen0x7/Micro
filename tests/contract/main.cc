@@ -33,7 +33,7 @@ int main()
 
         constexpr std::size_t bytes = 64;
         constexpr std::size_t alignment = alignof(std::max_align_t);
-        const auto r = scope.allocate(bytes, alignment);
+        const auto r = scope.try_allocate(bytes, alignment);
         if (!r)
         {
             return 2;
@@ -43,7 +43,7 @@ int main()
             return 3;
         }
         static_cast<volatile std::byte*>(*r)[0] = std::byte{0x5A};
-        if (!scope.deallocate(*r, bytes, alignment))
+        if (!scope.try_deallocate(*r, bytes, alignment))
         {
             return 4;
         }

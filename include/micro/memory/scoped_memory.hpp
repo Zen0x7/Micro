@@ -37,11 +37,11 @@ template <class Policy = single_thread_t> class scoped_memory_t : public detail:
 
     using std::pmr::memory_resource::allocate;
     using std::pmr::memory_resource::deallocate;
-    auto allocate(std::size_t bytes, std::size_t alignment) noexcept
+    auto try_allocate(std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<std::byte*, memory_error_t>;
-    auto allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
+    auto try_allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
         -> std::expected<std::byte*, memory_error_t>;
-    auto deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
+    auto try_deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void, memory_error_t>;
 
   private:
@@ -50,7 +50,7 @@ template <class Policy = single_thread_t> class scoped_memory_t : public detail:
     scoped_memory_t(thread_memory_t<Policy>& parent, budget_t budget) noexcept;
     scoped_memory_t(scoped_memory_t<Policy>& parent, budget_t budget) noexcept;
 
-    alignas(std::max_align_t) detail::handle_guard_t guard_;
+    alignas(std::max_align_t) detail::handle_guard_t<detail::guard_kind_t::scope> guard_;
 };
 
 } // namespace micro::memory

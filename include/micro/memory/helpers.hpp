@@ -33,7 +33,9 @@ concept pmr_container = !memory_rebind_copyable<T> && requires {
 
 template <class Resource>
 concept fallible_allocator = requires(Resource& res, std::size_t bytes, std::size_t alignment) {
-    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
+    {
+        res.try_allocate(bytes, alignment)
+    } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
 };
 
 template <class Resource>
@@ -41,7 +43,7 @@ concept secret_allocator =
     fallible_allocator<Resource> &&
     requires(Resource& res, std::size_t bytes, std::size_t alignment, secret_t secret) {
         {
-            res.allocate(bytes, alignment, secret)
+            res.try_allocate(bytes, alignment, secret)
         } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
     };
 
@@ -49,7 +51,7 @@ template <class Resource>
 concept fallible_deallocator =
     requires(Resource& res, std::byte* ptr, std::size_t bytes, std::size_t alignment) {
         {
-            res.deallocate(ptr, bytes, alignment)
+            res.try_deallocate(ptr, bytes, alignment)
         } -> std::same_as<std::expected<void, memory_error_t>>;
     };
 
@@ -103,7 +105,8 @@ template <secret_allocator Resource>
 auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool secret) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
-    return secret ? res.allocate(bytes, alignment, secret_t{}) : res.allocate(bytes, alignment);
+    return secret ? res.try_allocate(bytes, alignment, secret_t{})
+                  : res.try_allocate(bytes, alignment);
 }
 
 template <fallible_allocator Resource>
@@ -112,7 +115,7 @@ auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool 
     -> std::expected<std::byte*, memory_error_t>
 {
     (void)secret;
-    return res.allocate(bytes, alignment);
+    return res.try_allocate(bytes, alignment);
 }
 
 auto try_allocate(std::pmr::memory_resource& res, std::size_t bytes, std::size_t alignment,
@@ -122,7 +125,7 @@ template <fallible_deallocator Resource>
 auto try_deallocate(Resource& res, std::byte* ptr, std::size_t bytes,
                     std::size_t alignment) noexcept -> std::expected<void, memory_error_t>
 {
-    return res.deallocate(ptr, bytes, alignment);
+    return res.try_deallocate(ptr, bytes, alignment);
 }
 
 auto try_deallocate(std::pmr::memory_resource& res, std::byte* ptr, std::size_t bytes,

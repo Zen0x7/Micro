@@ -13,21 +13,10 @@
 namespace micro::memory
 {
 
-namespace detail
-{
-
-auto cleanup_thread_handle(core_handle_t& handle) noexcept -> void
-{
-    core_unregister(handle);
-}
-
-} // namespace detail
-
 template <class Policy>
 template <class RegionPolicy>
 thread_memory_t<Policy>::thread_memory_t(region_t<RegionPolicy>& region) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>()),
-      guard_(&detail::cleanup_thread_handle)
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<thread_memory_t>())
 {
     auto& handle = guard_.init_handle();
     auto& parent_handle = detail::core_handle_of(region.storage_);
@@ -63,15 +52,15 @@ auto thread_memory_t<Policy>::debug_counters() const noexcept -> detail::core_de
 #endif
 
 template <class Policy>
-auto thread_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
+auto thread_memory_t<Policy>::try_allocate(std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
     return detail::core_allocate(guard_.handle(), bytes, alignment, false);
 }
 
 template <class Policy>
-auto thread_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
-                                       secret_t secret) noexcept
+auto thread_memory_t<Policy>::try_allocate(std::size_t bytes, std::size_t alignment,
+                                           secret_t secret) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
     (void)secret;
@@ -79,8 +68,8 @@ auto thread_memory_t<Policy>::allocate(std::size_t bytes, std::size_t alignment,
 }
 
 template <class Policy>
-auto thread_memory_t<Policy>::deallocate(std::byte* ptr, std::size_t bytes,
-                                         std::size_t alignment) noexcept
+auto thread_memory_t<Policy>::try_deallocate(std::byte* ptr, std::size_t bytes,
+                                             std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
     return detail::core_deallocate(guard_.handle(), ptr, bytes, alignment);
@@ -94,13 +83,13 @@ template auto thread_memory_t<single_thread_t>::stats() const noexcept -> memory
 template auto thread_memory_t<single_thread_t>::debug_counters() const noexcept
     -> detail::core_debug_counters_t;
 #endif
-template auto thread_memory_t<single_thread_t>::allocate(std::size_t, std::size_t) noexcept
+template auto thread_memory_t<single_thread_t>::try_allocate(std::size_t, std::size_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<single_thread_t>::allocate(std::size_t, std::size_t,
-                                                         secret_t) noexcept
+template auto thread_memory_t<single_thread_t>::try_allocate(std::size_t, std::size_t,
+                                                             secret_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<single_thread_t>::deallocate(std::byte*, std::size_t,
-                                                           std::size_t) noexcept
+template auto thread_memory_t<single_thread_t>::try_deallocate(std::byte*, std::size_t,
+                                                               std::size_t) noexcept
     -> std::expected<void, memory_error_t>;
 
 template auto thread_memory_t<lock_free_t>::cleanup_resources() noexcept -> void;
@@ -111,12 +100,13 @@ template auto thread_memory_t<lock_free_t>::stats() const noexcept -> memory_sta
 template auto thread_memory_t<lock_free_t>::debug_counters() const noexcept
     -> detail::core_debug_counters_t;
 #endif
-template auto thread_memory_t<lock_free_t>::allocate(std::size_t, std::size_t) noexcept
+template auto thread_memory_t<lock_free_t>::try_allocate(std::size_t, std::size_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<lock_free_t>::allocate(std::size_t, std::size_t, secret_t) noexcept
+template auto thread_memory_t<lock_free_t>::try_allocate(std::size_t, std::size_t,
+                                                         secret_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<lock_free_t>::deallocate(std::byte*, std::size_t,
-                                                       std::size_t) noexcept
+template auto thread_memory_t<lock_free_t>::try_deallocate(std::byte*, std::size_t,
+                                                           std::size_t) noexcept
     -> std::expected<void, memory_error_t>;
 
 template auto thread_memory_t<thread_safe_t>::cleanup_resources() noexcept -> void;
@@ -127,12 +117,13 @@ template auto thread_memory_t<thread_safe_t>::stats() const noexcept -> memory_s
 template auto thread_memory_t<thread_safe_t>::debug_counters() const noexcept
     -> detail::core_debug_counters_t;
 #endif
-template auto thread_memory_t<thread_safe_t>::allocate(std::size_t, std::size_t) noexcept
+template auto thread_memory_t<thread_safe_t>::try_allocate(std::size_t, std::size_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<thread_safe_t>::allocate(std::size_t, std::size_t, secret_t) noexcept
+template auto thread_memory_t<thread_safe_t>::try_allocate(std::size_t, std::size_t,
+                                                           secret_t) noexcept
     -> std::expected<std::byte*, memory_error_t>;
-template auto thread_memory_t<thread_safe_t>::deallocate(std::byte*, std::size_t,
-                                                         std::size_t) noexcept
+template auto thread_memory_t<thread_safe_t>::try_deallocate(std::byte*, std::size_t,
+                                                             std::size_t) noexcept
     -> std::expected<void, memory_error_t>;
 
 template thread_memory_t<single_thread_t>::thread_memory_t(region_t<single_thread_t>&) noexcept;

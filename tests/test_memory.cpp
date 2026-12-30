@@ -130,14 +130,16 @@ auto expect_aligned(const std::byte* p, std::size_t alignment) -> void
 
 template <class T>
 concept fallible_resource = requires(T& res, std::size_t bytes, std::size_t alignment) {
-    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
+    {
+        res.try_allocate(bytes, alignment)
+    } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
 };
 
 template <fallible_resource R>
 auto try_alloc(R& res, std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<std::byte*, memory_error_t>
 {
-    return res.allocate(bytes, alignment);
+    return res.try_allocate(bytes, alignment);
 }
 
 template <class Policy>
@@ -151,7 +153,7 @@ template <class R>
 auto try_dealloc(R& res, std::byte* p, std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
-    return res.deallocate(p, bytes, alignment);
+    return res.try_deallocate(p, bytes, alignment);
 }
 
 auto is_budget_error(memory_error_t e) noexcept -> bool
@@ -593,15 +595,16 @@ TEST(LifetimeInvariants, ForeignPointerRejected)
     auto scope = mem.scope(budget_t{64 << 10});
 
     std::byte foreign[64]{};
-    expect_error(root.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
-    expect_error(net.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
-    expect_error(scope.deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+    expect_error(root.try_deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+    expect_error(net.try_deallocate(foreign, sizeof(foreign), 1), memory_error_t::foreign_pointer);
+    expect_error(scope.try_deallocate(foreign, sizeof(foreign), 1),
+                 memory_error_t::foreign_pointer);
 
-    auto owned = root.allocate(64, 8);
+    auto owned = root.try_allocate(64, 8);
     ASSERT_TRUE(owned.has_value());
-    expect_error(net.deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
-    expect_error(scope.deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
-    EXPECT_TRUE(root.deallocate(*owned, 64, 8).has_value());
+    expect_error(net.try_deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
+    expect_error(scope.try_deallocate(*owned, 64, 8), memory_error_t::foreign_pointer);
+    EXPECT_TRUE(root.try_deallocate(*owned, 64, 8).has_value());
     expect_reconciled(root);
 }
 
@@ -613,20 +616,20 @@ TEST(LifetimeInvariants, DoubleFreeRejected)
     auto mem = net.thread<single_thread_t>();
     auto scope = mem.scope(budget_t{64 << 10});
 
-    auto r_root = root.allocate(64, 8);
+    auto r_root = root.try_allocate(64, 8);
     ASSERT_TRUE(r_root.has_value());
-    EXPECT_TRUE(root.deallocate(*r_root, 64, 8).has_value());
-    expect_error(root.deallocate(*r_root, 64, 8), memory_error_t::foreign_pointer);
+    EXPECT_TRUE(root.try_deallocate(*r_root, 64, 8).has_value());
+    expect_error(root.try_deallocate(*r_root, 64, 8), memory_error_t::foreign_pointer);
 
-    auto r_region = net.allocate(64, 8);
+    auto r_region = net.try_allocate(64, 8);
     ASSERT_TRUE(r_region.has_value());
-    EXPECT_TRUE(net.deallocate(*r_region, 64, 8).has_value());
-    expect_error(net.deallocate(*r_region, 64, 8), memory_error_t::foreign_pointer);
+    EXPECT_TRUE(net.try_deallocate(*r_region, 64, 8).has_value());
+    expect_error(net.try_deallocate(*r_region, 64, 8), memory_error_t::foreign_pointer);
 
     auto r_scope = try_alloc(scope, 64, 8);
     ASSERT_TRUE(r_scope.has_value());
-    EXPECT_TRUE(scope.deallocate(*r_scope, 64, 8).has_value());
-    expect_error(scope.deallocate(*r_scope, 64, 8), memory_error_t::foreign_pointer);
+    EXPECT_TRUE(scope.try_deallocate(*r_scope, 64, 8).has_value());
+    expect_error(scope.try_deallocate(*r_scope, 64, 8), memory_error_t::foreign_pointer);
     expect_reconciled(root);
 }
 
@@ -644,21 +647,21 @@ TEST(LifetimeInvariants, ScopeViolationRejected)
 
     {
         scoped_memory_t<single_thread_t> child(parent);
-        expect_error(child.deallocate(*from_parent, 64, 8), memory_error_t::scope_violation);
+        expect_error(child.try_deallocate(*from_parent, 64, 8), memory_error_t::scope_violation);
 
         auto from_sibling = try_alloc(sibling, 64, 8);
         ASSERT_TRUE(from_sibling.has_value());
-        expect_error(child.deallocate(*from_sibling, 64, 8), memory_error_t::scope_violation);
-        EXPECT_TRUE(sibling.deallocate(*from_sibling, 64, 8).has_value());
+        expect_error(child.try_deallocate(*from_sibling, 64, 8), memory_error_t::scope_violation);
+        EXPECT_TRUE(sibling.try_deallocate(*from_sibling, 64, 8).has_value());
 
         auto from_child = try_alloc(child, 64, 8);
         ASSERT_TRUE(from_child.has_value());
-        auto back_to_parent = parent.deallocate(*from_child, 64, 8);
+        auto back_to_parent = parent.try_deallocate(*from_child, 64, 8);
         EXPECT_FALSE(back_to_parent.has_value());
-        EXPECT_TRUE(child.deallocate(*from_child, 64, 8).has_value());
+        EXPECT_TRUE(child.try_deallocate(*from_child, 64, 8).has_value());
     }
 
-    EXPECT_TRUE(parent.deallocate(*from_parent, 64, 8).has_value());
+    EXPECT_TRUE(parent.try_deallocate(*from_parent, 64, 8).has_value());
     expect_reconciled(root);
 }
 
@@ -708,7 +711,7 @@ TEST(LifetimeInvariants, ThousandNestedScopesWithLazyChunkAcquisition)
                 << "scope construction acquired chunks eagerly";
             auto result = try_alloc(parent, kBytes, 16);
             ASSERT_TRUE(result.has_value()) << "err=" << static_cast<int>(result.error());
-            EXPECT_TRUE(parent.deallocate(*result, kBytes, 16).has_value());
+            EXPECT_TRUE(parent.try_deallocate(*result, kBytes, 16).has_value());
             return;
         }
         scoped_memory_t<single_thread_t> child(parent);
@@ -749,8 +752,8 @@ TEST(MemoryOriginInvariants, NoImplicitFallbackOnExhaustion)
     auto mem = net.thread<single_thread_t>();
     auto scope = mem.scope(budget_t{1 << 20});
 
-    expect_error(root.allocate(512 << 10, 8), memory_error_t::exhausted);
-    expect_error(net.allocate(512 << 10, 8), memory_error_t::exhausted);
+    expect_error(root.try_allocate(512 << 10, 8), memory_error_t::exhausted);
+    expect_error(net.try_allocate(512 << 10, 8), memory_error_t::exhausted);
     expect_error(try_alloc(scope, 512 << 10, 8), memory_error_t::exhausted);
 
     EXPECT_EQ(root.stats().heap_bytes, 0u);
@@ -806,7 +809,7 @@ TEST(MemoryOriginInvariants, MaxRssCeilingIncludesHeapAndIsNeverExceeded)
     bool saw_exhaustion = false;
     for (std::size_t i = 0; i < 16; ++i)
     {
-        const auto r = net.allocate(64 << 10, 64);
+        const auto r = net.try_allocate(64 << 10, 64);
         if (r)
         {
             fill_pattern(*r, 64 << 10, std::byte{0x5A});
@@ -840,7 +843,7 @@ TEST(MemoryOriginInvariants, OverAlignedRequestsHonourAlignment)
         for (const std::size_t size : kSizes)
         {
             const std::array<std::expected<std::byte*, memory_error_t>, 3> results{
-                root.allocate(size, alignment), net.allocate(size, alignment),
+                root.try_allocate(size, alignment), net.try_allocate(size, alignment),
                 try_alloc(scope, size, alignment)};
             for (const auto& r : results)
             {
@@ -849,9 +852,9 @@ TEST(MemoryOriginInvariants, OverAlignedRequestsHonourAlignment)
                 fill_pattern(*r, size, std::byte{0x33});
             }
             expect_reconciled(root);
-            EXPECT_TRUE(root.deallocate(*results[0], size, alignment).has_value());
-            EXPECT_TRUE(net.deallocate(*results[1], size, alignment).has_value());
-            EXPECT_TRUE(scope.deallocate(*results[2], size, alignment).has_value());
+            EXPECT_TRUE(root.try_deallocate(*results[0], size, alignment).has_value());
+            EXPECT_TRUE(net.try_deallocate(*results[1], size, alignment).has_value());
+            EXPECT_TRUE(scope.try_deallocate(*results[2], size, alignment).has_value());
             expect_reconciled(root);
         }
     }
@@ -870,12 +873,12 @@ TEST(FragmentationInvariants, ReconciliationAfterEveryOperation)
         auto scope = mem.scope(budget_t{64 << 10});
         auto a = try_alloc(scope, 32 + (i % 128), 16);
         ASSERT_TRUE(a.has_value());
-        auto b = net.allocate(1024 + (i % 4096), 64);
+        auto b = net.try_allocate(1024 + (i % 4096), 64);
         ASSERT_TRUE(b.has_value());
         expect_reconciled(root);
-        EXPECT_TRUE(scope.deallocate(*a, 32 + (i % 128), 16).has_value());
+        EXPECT_TRUE(scope.try_deallocate(*a, 32 + (i % 128), 16).has_value());
         expect_reconciled(root);
-        EXPECT_TRUE(net.deallocate(*b, 1024 + (i % 4096), 64).has_value());
+        EXPECT_TRUE(net.try_deallocate(*b, 1024 + (i % 4096), 64).has_value());
         expect_reconciled(root);
     }
 }
@@ -950,10 +953,10 @@ TEST(FragmentationInvariants, HugeMmapBaselineAndWarmLargePool)
 
     for (std::size_t i = 0; i < 256; ++i)
     {
-        auto r = net.allocate(huge, 4096);
+        auto r = net.try_allocate(huge, 4096);
         ASSERT_TRUE(r.has_value());
         expect_aligned(*r, 4096);
-        EXPECT_TRUE(net.deallocate(*r, huge, 4096).has_value());
+        EXPECT_TRUE(net.try_deallocate(*r, huge, 4096).has_value());
         EXPECT_EQ(root.stats().bytes_mmap, baseline)
             << "dedicated mmap was retained after huge release";
         expect_reconciled(root);
@@ -964,16 +967,16 @@ TEST(FragmentationInvariants, HugeMmapBaselineAndWarmLargePool)
     constexpr std::size_t kCycles = 1024;
     for (std::size_t i = 0; i < kWarmup; ++i)
     {
-        auto r = net.allocate(large, 64);
+        auto r = net.try_allocate(large, 64);
         ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(net.deallocate(*r, large, 64).has_value());
+        EXPECT_TRUE(net.try_deallocate(*r, large, 64).has_value());
     }
     const memory_stats_t warm = root.stats();
     for (std::size_t i = 0; i < kCycles; ++i)
     {
-        auto r = net.allocate(large, 64);
+        auto r = net.try_allocate(large, 64);
         ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(net.deallocate(*r, large, 64).has_value());
+        EXPECT_TRUE(net.try_deallocate(*r, large, 64).has_value());
         EXPECT_EQ(root.stats().bytes_mmap, warm.bytes_mmap)
             << "warm large pool acquired a new mapping";
         EXPECT_LE(root.stats().chunks, warm.chunks + 1);
@@ -994,12 +997,12 @@ TEST(FragmentationInvariants, BoundedInternalWasteForNormalClasses)
     {
         const std::size_t bytes = (cfg.small_threshold / 2) + 1 + rng.pick(cfg.small_threshold / 2);
         const std::size_t before = root.stats().bytes_in_use;
-        auto r = net.allocate(bytes, 16);
+        auto r = net.try_allocate(bytes, 16);
         ASSERT_TRUE(r.has_value());
         const std::size_t allocated = root.stats().bytes_in_use - before;
         EXPECT_GE(allocated, bytes);
         EXPECT_LE(allocated, 2 * bytes) << "waste > 50% for bytes=" << bytes;
-        EXPECT_TRUE(net.deallocate(*r, bytes, 16).has_value());
+        EXPECT_TRUE(net.try_deallocate(*r, bytes, 16).has_value());
         expect_reconciled(root);
     }
 }
@@ -1015,9 +1018,9 @@ TEST(FragmentationInvariants, CacheStaysWithinCap)
     const std::size_t cap_bytes = cfg.thread_cache_cap * cfg.chunk_bytes;
     for (std::size_t i = 0; i < 1024; ++i)
     {
-        auto r = net.allocate(16 << 10, 64);
+        auto r = net.try_allocate(16 << 10, 64);
         ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(net.deallocate(*r, 16 << 10, 64).has_value());
+        EXPECT_TRUE(net.try_deallocate(*r, 16 << 10, 64).has_value());
         EXPECT_LE(root.stats().bytes_cached, cap_bytes);
         expect_reconciled(root);
     }
@@ -1035,7 +1038,7 @@ TEST(ConcurrencyInvariants, SingleThreadHotPathHasNoSyncState)
         auto r = try_alloc(scope, 64 + (i % 256), 16);
         ASSERT_TRUE(r.has_value());
         fill_pattern(*r, 64 + (i % 256), std::byte{0x77});
-        EXPECT_TRUE(scope.deallocate(*r, 64 + (i % 256), 16).has_value());
+        EXPECT_TRUE(scope.try_deallocate(*r, 64 + (i % 256), 16).has_value());
     }
 #if defined(MICRO_MEMORY_DEBUG)
     const auto counters = debug_counters_of<single_thread_t>(root);
@@ -1056,15 +1059,15 @@ TEST(ConcurrencyInvariants, ThreadSafeWarmCacheHitTakesNoLock)
     constexpr std::size_t kAlign = 16;
     constexpr std::size_t kHits = 96; // kHotCacheBytes / kBytes = 128
 
-    auto warm = mem.allocate(kBytes, kAlign);
+    auto warm = mem.try_allocate(kBytes, kAlign);
     ASSERT_TRUE(warm.has_value());
-    ASSERT_TRUE(mem.deallocate(*warm, kBytes, kAlign).has_value());
+    ASSERT_TRUE(mem.try_deallocate(*warm, kBytes, kAlign).has_value());
     const auto before = debug_counters_of<thread_safe_t>(root);
     for (std::size_t idx = 0; idx < kHits; ++idx)
     {
-        auto result = mem.allocate(kBytes, kAlign);
+        auto result = mem.try_allocate(kBytes, kAlign);
         ASSERT_TRUE(result.has_value());
-        EXPECT_TRUE(mem.deallocate(*result, kBytes, kAlign).has_value());
+        EXPECT_TRUE(mem.try_deallocate(*result, kBytes, kAlign).has_value());
     }
     const auto after = debug_counters_of<thread_safe_t>(root);
     EXPECT_EQ(after.lock_acquisitions, before.lock_acquisitions)
@@ -1096,7 +1099,7 @@ TEST(ConcurrencyInvariants, ThreadSafeMultiThreadNoRace)
                 for (std::size_t i = 0; i < kOps; ++i)
                 {
                     const std::size_t bytes = 32 + ((i + t) % 512);
-                    auto shared = net.allocate(bytes, 16);
+                    auto shared = net.try_allocate(bytes, 16);
                     if (!shared)
                     {
                         ok[t] = false;
@@ -1106,12 +1109,12 @@ TEST(ConcurrencyInvariants, ThreadSafeMultiThreadNoRace)
                     auto local = try_alloc(scope, 16 + (i % 64), 8);
                     if (!local)
                     {
-                        (void)net.deallocate(*shared, bytes, 16);
+                        (void)net.try_deallocate(*shared, bytes, 16);
                         ok[t] = false;
                         return;
                     }
-                    if (!scope.deallocate(*local, 16 + (i % 64), 8) ||
-                        !net.deallocate(*shared, bytes, 16))
+                    if (!scope.try_deallocate(*local, 16 + (i % 64), 8) ||
+                        !net.try_deallocate(*shared, bytes, 16))
                     {
                         ok[t] = false;
                         return;
@@ -1150,7 +1153,7 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
         {
             for (std::size_t i = 0; i < kChunks; ++i)
             {
-                auto r = net.allocate(sizeof(std::size_t), alignof(std::size_t));
+                auto r = net.try_allocate(sizeof(std::size_t), alignof(std::size_t));
                 if (!r)
                 {
                     return;
@@ -1170,7 +1173,7 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
                 }
                 if (!enqueued)
                 {
-                    (void)net.deallocate(*r, sizeof(std::size_t), alignof(std::size_t));
+                    (void)net.try_deallocate(*r, sizeof(std::size_t), alignof(std::size_t));
                     return;
                 }
                 ++pushed;
@@ -1203,7 +1206,7 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
                 }
                 seen[seq] = true;
                 ++popped;
-                if (!net.deallocate(r->data, r->bytes, r->alignment))
+                if (!net.try_deallocate(r->data, r->bytes, r->alignment))
                 {
                     return;
                 }
@@ -1270,13 +1273,13 @@ TEST(ConcurrencyInvariants, ThroughputScalingSmoke)
                         const double start = cpu_seconds();
                         for (std::size_t i = 0; i < kOpsPerThread; ++i)
                         {
-                            auto result = mem.allocate(kBytes, 16);
+                            auto result = mem.try_allocate(kBytes, 16);
                             if (!result)
                             {
                                 ok[t] = false;
                                 return;
                             }
-                            if (!mem.deallocate(*result, kBytes, 16))
+                            if (!mem.try_deallocate(*result, kBytes, 16))
                             {
                                 ok[t] = false;
                                 return;
@@ -1324,10 +1327,10 @@ TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
 
     constexpr std::size_t kBytes = 128;
     constexpr std::size_t kAlign = 8;
-    auto r = scope.allocate(kBytes, kAlign, secret_t{});
+    auto r = scope.try_allocate(kBytes, kAlign, secret_t{});
     ASSERT_TRUE(r.has_value());
     fill_pattern(*r, kBytes, std::byte{0xA5});
-    EXPECT_TRUE(scope.deallocate(*r, kBytes, kAlign).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*r, kBytes, kAlign).has_value());
 
     const volatile std::byte* wiped = *r;
     for (std::size_t i = 0; i < kBytes; ++i)
@@ -1345,7 +1348,7 @@ TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
             EXPECT_EQ(static_cast<unsigned char>(bytes[i]), 0u);
         }
     }
-    EXPECT_TRUE(scope.deallocate(*reused, kBytes, kAlign).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*reused, kBytes, kAlign).has_value());
     expect_reconciled(root);
 }
 
@@ -1363,19 +1366,19 @@ TEST(RegionAndSecretInvariants, NonSecretBlocksHaveNoWipeGuarantee)
     auto r = try_alloc(scope, 64, 8);
     ASSERT_TRUE(r.has_value());
     fill_pattern(*r, 64, std::byte{0xC3});
-    EXPECT_TRUE(scope.deallocate(*r, 64, 8).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*r, 64, 8).has_value());
     auto reused = try_alloc(scope, 64, 8);
     ASSERT_TRUE(reused.has_value());
-    EXPECT_TRUE(scope.deallocate(*reused, 64, 8).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*reused, 64, 8).has_value());
 #if defined(MICRO_MEMORY_DEBUG)
     const auto after_plain = debug_counters_of<thread_safe_t>(root);
     EXPECT_EQ(after_plain.bzero_calls, before.bzero_calls)
         << "S2: unflagged deallocate performed a bzero call";
 
-    auto secret = scope.allocate(64, 8, secret_t{});
+    auto secret = scope.try_allocate(64, 8, secret_t{});
     ASSERT_TRUE(secret.has_value());
     fill_pattern(*secret, 64, std::byte{0xC3});
-    EXPECT_TRUE(scope.deallocate(*secret, 64, 8).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*secret, 64, 8).has_value());
     const auto after_secret = debug_counters_of<thread_safe_t>(root);
     EXPECT_GE(after_secret.bzero_calls, after_plain.bzero_calls + 1u)
         << "S2: secret deallocate did not wipe";
@@ -1394,23 +1397,23 @@ TEST(RegionAndSecretInvariants, RegionBudgetsAreIndependent)
     auto& net = root.region("network", budget_t{64 << 10});
     auto& orm = root.region("orm", budget_t{1 << 20});
 
-    auto first = net.allocate(32 << 10, 16);
+    auto first = net.try_allocate(32 << 10, 16);
     ASSERT_TRUE(first.has_value());
     const std::size_t orm_before = orm.stats().bytes_in_use;
-    const auto exceeded = net.allocate(64 << 10, 16);
+    const auto exceeded = net.try_allocate(64 << 10, 16);
     ASSERT_FALSE(exceeded.has_value());
     EXPECT_EQ(exceeded.error(), memory_error_t::out_of_region_budget);
     EXPECT_EQ(orm.stats().bytes_in_use, orm_before);
 
-    auto orm_alloc = orm.allocate(32 << 10, 16);
+    auto orm_alloc = orm.try_allocate(32 << 10, 16);
     ASSERT_TRUE(orm_alloc.has_value());
     expect_region_name(net.stats(), "network");
     expect_region_name(orm.stats(), "orm");
     EXPECT_EQ(net.budget().bytes, 64 << 10);
     EXPECT_EQ(orm.budget().bytes, 1 << 20);
 
-    EXPECT_TRUE(net.deallocate(*first, 32 << 10, 16).has_value());
-    EXPECT_TRUE(orm.deallocate(*orm_alloc, 32 << 10, 16).has_value());
+    EXPECT_TRUE(net.try_deallocate(*first, 32 << 10, 16).has_value());
+    EXPECT_TRUE(orm.try_deallocate(*orm_alloc, 32 << 10, 16).has_value());
     expect_reconciled(root);
 }
 
@@ -1529,7 +1532,7 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     {
         g_handler_supply_enabled = false;
         reset_handler_probe();
-        (void)net.allocate(1 << 20, 4096); // cannot fit in mmap; handler reports exact headroom
+        (void)net.try_allocate(1 << 20, 4096); // cannot fit in mmap; handler reports exact headroom
         return g_handler_budget_left;
     };
 
@@ -1537,7 +1540,7 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     // [kHandlerBytes, kHandlerBytes + 4 KiB): too small for mmap, enough for the handler.
     while (accounted_headroom() >= kHandlerBytes + 4096)
     {
-        auto f = net.allocate(1, 4096);
+        auto f = net.try_allocate(1, 4096);
         ASSERT_TRUE(f.has_value());
         fill.push_back(*f);
     }
@@ -1545,14 +1548,14 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     {
         std::byte* back = fill.back();
         fill.pop_back();
-        EXPECT_TRUE(net.deallocate(back, 1, 4096).has_value());
+        EXPECT_TRUE(net.try_deallocate(back, 1, 4096).has_value());
     }
     ASSERT_GE(accounted_headroom(), kHandlerBytes);
     ASSERT_LT(accounted_headroom(), kHandlerBytes + 4096);
 
     g_handler_supply_enabled = true;
     reset_handler_probe();
-    const auto r = net.allocate(kHandlerBytes, kHandlerAlignment);
+    const auto r = net.try_allocate(kHandlerBytes, kHandlerAlignment);
     ASSERT_TRUE(r.has_value()) << "handler-supplied segment was not returned; err="
                                << static_cast<int>(r.error()) << " calls=" << g_handler_calls
                                << " headroom=" << g_handler_budget_left;
@@ -1563,19 +1566,19 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
     expect_reconciled(root);
 
-    EXPECT_TRUE(net.deallocate(*r, kHandlerBytes, kHandlerAlignment).has_value());
+    EXPECT_TRUE(net.try_deallocate(*r, kHandlerBytes, kHandlerAlignment).has_value());
     EXPECT_EQ(g_handler_releases, 1u);
     EXPECT_EQ(root.stats().heap_bytes, 0u);
 
     // A second handler segment that cannot fit under the ceiling is rejected with exhausted.
     g_handler_supply_enabled = true;
-    expect_error(net.allocate(768 << 10, 64), memory_error_t::exhausted);
+    expect_error(net.try_allocate(768 << 10, 64), memory_error_t::exhausted);
     EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
     expect_reconciled(root);
 
     for (std::byte* p : fill)
     {
-        EXPECT_TRUE(net.deallocate(p, 1, 4096).has_value());
+        EXPECT_TRUE(net.try_deallocate(p, 1, 4096).has_value());
     }
     expect_reconciled(root);
 }
@@ -1588,13 +1591,13 @@ TEST(ShutdownInvariants, CloseRejectsNewAllocationsAndShutdownDrains)
     auto mem = net.thread<single_thread_t>();
     auto scope = mem.scope(budget_t{64 << 10});
 
-    auto before = root.allocate(64, 8);
+    auto before = root.try_allocate(64, 8);
     ASSERT_TRUE(before.has_value());
-    EXPECT_TRUE(root.deallocate(*before, 64, 8).has_value());
+    EXPECT_TRUE(root.try_deallocate(*before, 64, 8).has_value());
 
     root.close();
-    expect_error(root.allocate(64, 8), memory_error_t::shut_down);
-    expect_error(net.allocate(64, 8), memory_error_t::shut_down);
+    expect_error(root.try_allocate(64, 8), memory_error_t::shut_down);
+    expect_error(net.try_allocate(64, 8), memory_error_t::shut_down);
     expect_error(try_alloc(scope, 64, 8), memory_error_t::shut_down);
     expect_reconciled(root);
 
@@ -1612,7 +1615,7 @@ TEST(ShutdownInvariants, ShutdownAfterChildrenDrainedReleasesMappings)
         auto scope = mem.scope(budget_t{64 << 10});
         auto r = try_alloc(scope, 256, 16);
         ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(scope.deallocate(*r, 256, 16).has_value());
+        EXPECT_TRUE(scope.try_deallocate(*r, 256, 16).has_value());
     }
     root.close();
     root.shutdown();
@@ -1636,13 +1639,13 @@ TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
 
             constexpr std::size_t kLargeBytes = 32 << 10;
             constexpr std::size_t kHugeBytes = 128 << 10;
-            auto small_secret = scope.allocate(128, 16, secret_t{});
+            auto small_secret = scope.try_allocate(128, 16, secret_t{});
             ASSERT_TRUE(small_secret.has_value());
-            auto large_secret = net.allocate(kLargeBytes, 64, secret_t{});
+            auto large_secret = net.try_allocate(kLargeBytes, 64, secret_t{});
             ASSERT_TRUE(large_secret.has_value());
-            auto huge_secret = net.allocate(kHugeBytes, 4096, secret_t{});
+            auto huge_secret = net.try_allocate(kHugeBytes, 4096, secret_t{});
             ASSERT_TRUE(huge_secret.has_value());
-            auto huge_plain = net.allocate(kHugeBytes, 4096);
+            auto huge_plain = net.try_allocate(kHugeBytes, 4096);
             ASSERT_TRUE(huge_plain.has_value());
 
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__) && !defined(MICRO_TESTS_ASAN)
@@ -1657,10 +1660,10 @@ TEST(ShutdownInvariants, RootDestructionLeavesNoResidualMappings)
             EXPECT_FALSE(created.empty()) << "L7: root created no anonymous mappings";
 #endif
 
-            EXPECT_TRUE(net.deallocate(*huge_plain, kHugeBytes, 4096).has_value());
-            EXPECT_TRUE(net.deallocate(*huge_secret, kHugeBytes, 4096).has_value());
-            EXPECT_TRUE(net.deallocate(*large_secret, kLargeBytes, 64).has_value());
-            EXPECT_TRUE(scope.deallocate(*small_secret, 128, 16).has_value());
+            EXPECT_TRUE(net.try_deallocate(*huge_plain, kHugeBytes, 4096).has_value());
+            EXPECT_TRUE(net.try_deallocate(*huge_secret, kHugeBytes, 4096).has_value());
+            EXPECT_TRUE(net.try_deallocate(*large_secret, kLargeBytes, 64).has_value());
+            EXPECT_TRUE(scope.try_deallocate(*small_secret, 128, 16).has_value());
         }
         root.close();
         root.shutdown();
@@ -1702,11 +1705,11 @@ TEST(RecoveryInvariants, NoPartialStateAfterFailedAllocation)
     process_memory_t<thread_safe_t> root(cfg);
     auto& net = root.region("network", budget_t{16 << 10});
 
-    auto ok = net.allocate(8 << 10, 64);
+    auto ok = net.try_allocate(8 << 10, 64);
     ASSERT_TRUE(ok.has_value());
     const memory_stats_t before = root.stats();
 
-    const auto failed = net.allocate(16 << 10, 64);
+    const auto failed = net.try_allocate(16 << 10, 64);
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), memory_error_t::out_of_region_budget);
 
@@ -1719,7 +1722,7 @@ TEST(RecoveryInvariants, NoPartialStateAfterFailedAllocation)
     EXPECT_LE(after.bytes_cached, cfg.thread_cache_cap * cfg.chunk_bytes);
     expect_reconciled(root);
 
-    EXPECT_TRUE(net.deallocate(*ok, 8 << 10, 64).has_value());
+    EXPECT_TRUE(net.try_deallocate(*ok, 8 << 10, 64).has_value());
     expect_reconciled(root);
 }
 
@@ -1753,7 +1756,7 @@ TEST(RecoveryInvariants, RecoveryAfterScopeResetSucceeds)
 
     const auto retry = try_alloc(scope, 1024, 16);
     ASSERT_TRUE(retry.has_value());
-    EXPECT_TRUE(scope.deallocate(*retry, 1024, 16).has_value());
+    EXPECT_TRUE(scope.try_deallocate(*retry, 1024, 16).has_value());
     expect_reconciled(root);
 }
 
@@ -1826,12 +1829,12 @@ TEST(ModelCheckedInvariants, BoundaryMatrix)
         for (const std::size_t alignment : kAlignments)
         {
             const memory_stats_t before = root.stats();
-            const auto r = net.allocate(size, alignment);
+            const auto r = net.try_allocate(size, alignment);
             if (r)
             {
                 expect_aligned(*r, alignment);
                 fill_pattern(*r, size, std::byte{0x11});
-                EXPECT_TRUE(net.deallocate(*r, size, alignment).has_value());
+                EXPECT_TRUE(net.try_deallocate(*r, size, alignment).has_value());
             }
             else
             {
