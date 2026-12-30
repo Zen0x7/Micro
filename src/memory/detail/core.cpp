@@ -452,27 +452,6 @@ auto charge_owner_chain(core_handle_t& handle, std::size_t delta, bool increase,
     return {};
 }
 
-[[nodiscard]] auto find_id_slot(const mmap_array_t<id_entry_t>& table,
-                                const core_handle_t* owner_id) noexcept -> std::size_t
-{
-    const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(ptr_addr(owner_id)) & mask;
-    for (std::size_t step = 0; step < table.capacity; ++step)
-    {
-        const auto& entry = checked_at(table, slot);
-        if (!entry.active && !entry.tombstone)
-        {
-            return kNoIndex;
-        }
-        if (entry.active && entry.id == owner_id)
-        {
-            return slot;
-        }
-        slot = (slot + 1) & mask;
-    }
-    return kNoIndex;
-}
-
 auto insert_id_entry(mmap_array_t<id_entry_t>& table, const id_entry_t& entry) noexcept -> void
 {
     const std::size_t mask = table.capacity - 1;
