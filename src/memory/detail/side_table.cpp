@@ -127,9 +127,10 @@ template <class T>
     {
         return false;
     }
-    const std::size_t mask = table.capacity - 1;
+    const std::size_t capacity = table.capacity;
+    const std::size_t mask = capacity - 1;
     std::size_t tombstone = kNoIndex;
-    for (std::size_t step = 0; step < table.capacity; ++step)
+    for (std::size_t step = 0; step < capacity; ++step)
     {
         const std::size_t cursor = (start + step) & mask;
         auto& candidate = checked_at(table, cursor);
@@ -328,8 +329,8 @@ auto register_resource(core_handle_t& handle, const core_handle_t* owner_id,
     {
         side_table_fatal("resource registration");
     }
-    const std::size_t existing = find_id_slot(state.arrays.id_map, owner_id);
-    if (existing == kNoIndex)
+    if (const std::size_t existing = find_id_slot(state.arrays.id_map, owner_id);
+        existing == kNoIndex)
     {
         const id_entry_t entry{
             .id = owner_id, .owner_index = handle.identity.owner_index, .active = true};
@@ -430,7 +431,7 @@ auto register_allocation(core_handle_t& handle, const core_handle_t* owner_id, s
 }
 
 auto unregister_allocation(core_handle_t& handle, const core_handle_t* owner_id,
-                           std::byte* ptr) noexcept -> void
+                           const std::byte* ptr) noexcept -> void
 {
 #ifdef MICRO_MEMORY_DEBUG
     if (owner_id == nullptr || ptr == nullptr)
@@ -467,8 +468,8 @@ auto query_allocation(const core_handle_t& handle, const core_handle_t* owner_id
     }
     side_guard_t guard(handle);
     const core_state_t& state = *handle.root;
-    const std::size_t slot = find_alloc_slot(state.arrays.debug_allocs, ptr);
-    if (slot < state.arrays.debug_allocs.capacity &&
+    if (const std::size_t slot = find_alloc_slot(state.arrays.debug_allocs, ptr);
+        slot < state.arrays.debug_allocs.capacity &&
         checked_at(state.arrays.debug_allocs, slot).id == owner_id)
     {
         const auto& entry = checked_at(state.arrays.debug_allocs, slot);
@@ -669,8 +670,8 @@ auto register_handler_segment(core_handle_t& handle,
                               .bytes = registration.bytes,
                               .active = true,
                               .release = registration.release};
-    const std::size_t slot = find_handler_slot(state.arrays.side_handlers, ptr);
-    if (slot < state.arrays.side_handlers.capacity)
+    if (const std::size_t slot = find_handler_slot(state.arrays.side_handlers, ptr);
+        slot < state.arrays.side_handlers.capacity)
     {
         checked_at(state.arrays.side_handlers, slot) = entry;
         return;
@@ -685,7 +686,7 @@ auto register_handler_segment(core_handle_t& handle,
     }
 }
 
-auto unregister_handler_segment(core_handle_t& handle, std::byte* ptr) noexcept -> void
+auto unregister_handler_segment(core_handle_t& handle, const std::byte* ptr) noexcept -> void
 {
     if (ptr == nullptr)
     {

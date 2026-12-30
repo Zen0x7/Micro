@@ -1,0 +1,3849 @@
+        -:    0:Source:/home/ian/projects/microcpp/src/memory/detail/core.hpp
+        -:    0:Graph:../../../../tmp/opencode/covcheck/CMakeFiles/micro.dir/src/memory/detail/core.cpp.gcno
+        -:    0:Data:../../../../tmp/opencode/covcheck/CMakeFiles/micro.dir/src/memory/detail/core.cpp.gcda
+        -:    0:Runs:43
+        -:    1:// SPDX-License-Identifier: AGPL-3.0-only
+        -:    2:
+        -:    3:#ifndef MICRO_MEMORY_DETAIL_CORE_HPP
+        -:    4:#define MICRO_MEMORY_DETAIL_CORE_HPP
+        -:    5:
+        -:    6:#include <algorithm>
+        -:    7:#include <array>
+        -:    8:#include <atomic>
+        -:    9:#include <bit>
+        -:   10:#include <cstddef>
+        -:   11:#include <cstdint>
+        -:   12:#include <cstdlib>
+        -:   13:#include <cstring>
+        -:   14:#include <expected>
+        -:   15:#include <functional>
+        -:   16:#include <limits>
+        -:   17:#include <memory>
+        -:   18:#include <micro/memory/detail/storage.hpp>
+        -:   19:#include <micro/memory/types.hpp>
+        -:   20:#include <new>
+        -:   21:#include <span>
+        -:   22:#include <string_view>
+        -:   23:#include <strings.h>
+        -:   24:#include <sys/mman.h>
+        -:   25:#include <thread>
+        -:   26:#include <type_traits>
+        -:   27:#include <unistd.h>
+        -:   28:#include <utility>
+        -:   29:
+        -:   30:namespace micro::memory::detail
+        -:   31:{
+        -:   32:
+        -:   33:inline constexpr std::size_t kNoOffset = std::numeric_limits<std::size_t>::max();
+        -:   34:inline constexpr std::size_t kMinClassBytes = 16;
+        -:   35:inline constexpr std::size_t kLoadPercent = 70;
+        -:   36:inline constexpr std::size_t kPercent = 100;
+        -:   37:inline constexpr std::uint64_t kHashMixOne = 0xff51afd7ed558ccdULL;
+        -:   38:inline constexpr std::uint64_t kHashMixTwo = 0xc4ceb9fe1a85ec53ULL;
+        -:   39:inline constexpr std::uint64_t kCanaryMixOne = 0x9E3779B97F4A7C15ULL;
+        -:   40:inline constexpr std::uint64_t kCanaryMixTwo = 0xBF58476D1CE4E5B9ULL;
+        -:   41:inline constexpr std::size_t kHashShift = 33;
+        -:   42:inline constexpr unsigned char kCanaryMaskByte = 0xFFU;
+        -:   43:inline constexpr std::size_t kMinInitialCapacity = 16;
+        -:   44:inline constexpr std::size_t kHotCacheBytes = 8 << 10;
+        -:   45:inline constexpr std::size_t kHotAtomicSlots = 64;
+        -:   46:inline constexpr std::size_t kCacheLineBytes = 64;
+        -:   47:
+        -:   48:[[nodiscard]] inline auto needs_growth(std::size_t used, std::size_t capacity) noexcept -> bool
+        -:   49:{
+    32579:   50:    return capacity == 0 || (used + 1) * kPercent > capacity * kLoadPercent;
+    27056:   50-block 2
+branch  0 taken 27056 (fallthrough)
+branch  1 taken 0
+    27056:   50-block 3
+branch  2 taken 16 (fallthrough)
+branch  3 taken 27040
+        7:   50-block 4
+branch  4 taken 7 (fallthrough)
+branch  5 taken 0
+        7:   50-block 5
+branch  6 taken 0 (fallthrough)
+branch  7 taken 7
+     5516:   50-block 2
+branch  8 taken 5516 (fallthrough)
+branch  9 taken 0
+     5516:   50-block 3
+branch 10 taken 7 (fallthrough)
+branch 11 taken 5509
+        -:   51:}
+        -:   52:
+        -:   53:template <class T> struct mmap_array_t
+        -:   54:{
+        -:   55:    T* data = nullptr;
+        -:   56:    std::size_t bytes = 0;
+        -:   57:    std::size_t capacity = 0;
+        -:   58:    std::size_t used = 0;
+        -:   59:};
+        -:   60:
+        -:   61:[[nodiscard]] constexpr auto align_up(std::size_t value, std::size_t alignment) noexcept
+        -:   62:    -> std::size_t
+        -:   63:{
+ 3719334*:   64:    return (value + (alignment - 1)) & ~(alignment - 1);
+branch  0 taken 0 (fallthrough)
+branch  1 taken 37
+branch  2 never executed (fallthrough)
+branch  3 never executed
+branch  4 taken 0 (fallthrough)
+branch  5 taken 1
+     3835:   64-block 6
+branch  6 taken 1 (fallthrough)
+branch  7 taken 3834
+     3657:   64-block 17
+branch  8 taken 0 (fallthrough)
+branch  9 taken 3657
+       85:   64-block 5
+call   10 returned 85
+    11145:   64-block 12
+        2:   64-block 13
+branch 11 taken 2 (fallthrough)
+branch 12 taken 0
+    %%%%%:   64-block 23
+branch 13 never executed (fallthrough)
+branch 14 never executed
+    11139:   64-block 7
+branch 15 taken 11139 (fallthrough)
+branch 16 taken 0
+        1:   64-block 3
+     4139:   64-block 11
+     4396:   64-block 11
+branch 17 taken 4396 (fallthrough)
+branch 18 taken 0
+       40:   64-block 5
+call   19 returned 40
+    %%%%%:   64-block 9
+branch 20 never executed (fallthrough)
+branch 21 never executed
+       40:   64-block 6
+branch 22 taken 0 (fallthrough)
+branch 23 taken 40
+  3680817:   64-block 5
+branch 24 taken 3680817 (fallthrough)
+branch 25 taken 0
+        -:   65:}
+        -:   66:
+        -:   67:[[nodiscard]] inline auto hash_word(std::uintptr_t value) noexcept -> std::size_t
+        -:   68:{
+        -:   69:    auto mixed = static_cast<std::uint64_t>(value);
+  115328*:   70:    mixed ^= mixed >> kHashShift;
+  115328*:   71:    mixed *= kHashMixOne;
+  115328*:   72:    mixed ^= mixed >> kHashShift;
+  115328*:   73:    mixed *= kHashMixTwo;
+  115328*:   74:    mixed ^= mixed >> kHashShift;
+    38505:   74-block 2
+    69544:   74-block 2
+        7:   74-block 4
+      335:   74-block 4
+     6935:   74-block 2
+        2:   74-block 2
+        -:   75:    return static_cast<std::size_t>(mixed);
+        -:   76:}
+        -:   77:
+        -:   78:template <class T> [[nodiscard]] inline auto ptr_addr(const T* ptr) noexcept -> std::uintptr_t
+        -:   79:{
+        -:   80:    return static_cast<std::uintptr_t>(std::hash<const T*>{}(ptr));
+        -:   81:}
+        -:   82:
+        -:   83:[[nodiscard]] inline auto byte_slice(std::byte* base, std::size_t length, std::size_t offset,
+        -:   84:                                     std::size_t count) noexcept -> std::span<std::byte>
+        -:   85:{
+        -:   86:    return std::span<std::byte>(base, length).subspan(offset, count);
+        -:   87:}
+        -:   88:
+        -:   89:[[nodiscard]] inline auto byte_end(std::byte* base, std::size_t length) noexcept -> std::byte*
+        -:   90:{
+        -:   91:    return std::to_address(std::span<std::byte>(base, length).end());
+        -:   92:}
+        -:   93:
+        -:   94:[[nodiscard]] inline auto const_byte_end(const std::byte* base, std::size_t length) noexcept
+        -:   95:    -> const std::byte*
+        -:   96:{
+        -:   97:    return std::to_address(std::span<const std::byte>(base, length).end());
+        -:   98:}
+        -:   99:
+        -:  100:template <class T> inline auto checked_at(mmap_array_t<T>& array, std::size_t index) noexcept -> T&
+        -:  101:{
+  526650*:  102:    if (index >= array.capacity)
+      342:  102-block 5
+branch  0 taken 0 (fallthrough)
+branch  1 taken 342
+       38:  102-block 9
+branch  2 taken 0 (fallthrough)
+branch  3 taken 38
+       76:  102-block 15
+branch  4 taken 0 (fallthrough)
+branch  5 taken 76
+      418:  102-block 22
+branch  6 taken 0 (fallthrough)
+branch  7 taken 418
+      836:  102-block 25
+branch  8 taken 0 (fallthrough)
+branch  9 taken 836
+       38:  102-block 31
+branch 10 taken 0 (fallthrough)
+branch 11 taken 38
+       11:  102-block 9
+branch 12 taken 0 (fallthrough)
+branch 13 taken 11
+    %%%%%:  102-block 6
+branch 14 never executed (fallthrough)
+branch 15 never executed
+branch 16 never executed (fallthrough)
+branch 17 never executed
+    %%%%%:  102-block 12
+branch 18 never executed (fallthrough)
+branch 19 never executed
+      123:  102-block 26
+branch 20 taken 0 (fallthrough)
+branch 21 taken 123
+branch 22 taken 0 (fallthrough)
+branch 23 taken 5610
+    15781:  102-block 12
+branch 24 taken 0 (fallthrough)
+branch 25 taken 15781
+        2:  102-block 15
+branch 26 taken 0 (fallthrough)
+branch 27 taken 2
+branch 28 taken 0 (fallthrough)
+branch 29 taken 15779
+    15779:  102-block 34
+branch 30 taken 0 (fallthrough)
+branch 31 taken 15779
+    27184:  102-block 11
+branch 32 taken 0 (fallthrough)
+branch 33 taken 27184
+    26877:  102-block 33
+branch 34 taken 0 (fallthrough)
+branch 35 taken 26877
+    %%%%%:  102-block 37
+branch 36 never executed (fallthrough)
+branch 37 never executed
+     3654:  102-block 10
+branch 38 taken 0 (fallthrough)
+branch 39 taken 3654
+       50:  102-block 14
+branch 40 taken 0 (fallthrough)
+branch 41 taken 50
+        1:  102-block 17
+branch 42 taken 0 (fallthrough)
+branch 43 taken 1
+     3657:  102-block 17
+branch 44 taken 0 (fallthrough)
+branch 45 taken 3657
+       85:  102-block 7
+branch 46 taken 0 (fallthrough)
+branch 47 taken 85
+    11145:  102-block 10
+branch 48 taken 0 (fallthrough)
+branch 49 taken 11145
+    %%%%%:  102-block 23
+branch 50 never executed (fallthrough)
+branch 51 never executed
+    11139:  102-block 3
+branch 52 taken 0 (fallthrough)
+branch 53 taken 11139
+       11:  102-block 11
+branch 54 taken 0 (fallthrough)
+branch 55 taken 11
+    11989:  102-block 8
+branch 56 taken 0 (fallthrough)
+branch 57 taken 11989
+        1:  102-block 4
+branch 58 taken 0 (fallthrough)
+branch 59 taken 1
+     4396:  102-block 3
+branch 60 taken 0 (fallthrough)
+branch 61 taken 4396
+branch 62 taken 0 (fallthrough)
+branch 63 taken 4396
+     4396:  102-block 9
+branch 64 taken 0 (fallthrough)
+branch 65 taken 4396
+     4407:  102-block 2
+branch 66 taken 0 (fallthrough)
+branch 67 taken 4407
+branch 68 taken 0 (fallthrough)
+branch 69 taken 4365
+       85:  102-block 2
+branch 70 taken 0 (fallthrough)
+branch 71 taken 85
+branch 72 taken 0 (fallthrough)
+branch 73 taken 85
+       85:  102-block 9
+branch 74 taken 0 (fallthrough)
+branch 75 taken 85
+       79:  102-block 2
+branch 76 taken 0 (fallthrough)
+branch 77 taken 79
+       79:  102-block 2
+branch 78 taken 0 (fallthrough)
+branch 79 taken 79
+      140:  102-block 5
+branch 80 taken 0 (fallthrough)
+branch 81 taken 140
+    %%%%%:  102-block 4
+branch 82 never executed (fallthrough)
+branch 83 never executed
+      140:  102-block 7
+branch 84 taken 0 (fallthrough)
+branch 85 taken 140
+      164:  102-block 4
+branch 86 taken 0 (fallthrough)
+branch 87 taken 164
+       85:  102-block 7
+branch 88 taken 0 (fallthrough)
+branch 89 taken 85
+       85:  102-block 9
+branch 90 taken 0 (fallthrough)
+branch 91 taken 85
+    11989:  102-block 2
+branch 92 taken 0 (fallthrough)
+branch 93 taken 11989
+    11989:  102-block 4
+branch 94 taken 0 (fallthrough)
+branch 95 taken 11989
+        2:  102-block 14
+branch 96 taken 0 (fallthrough)
+branch 97 taken 2
+    11989:  102-block 18
+branch 98 taken 0 (fallthrough)
+branch 99 taken 11989
+    %%%%%:  102-block 2
+branch 100 never executed (fallthrough)
+branch 101 never executed
+    %%%%%:  102-block 5
+branch 102 never executed (fallthrough)
+branch 103 never executed
+branch 104 never executed (fallthrough)
+branch 105 never executed
+    11989:  102-block 2
+branch 106 taken 0 (fallthrough)
+branch 107 taken 11989
+    11989:  102-block 10
+branch 108 taken 0 (fallthrough)
+branch 109 taken 11989
+        2:  102-block 13
+branch 110 taken 0 (fallthrough)
+branch 111 taken 2
+        2:  102-block 15
+branch 112 taken 0 (fallthrough)
+branch 113 taken 2
+    11989:  102-block 23
+branch 114 taken 0 (fallthrough)
+branch 115 taken 11989
+      161:  102-block 2
+branch 116 taken 0 (fallthrough)
+branch 117 taken 161
+      161:  102-block 17
+branch 118 taken 0 (fallthrough)
+branch 119 taken 161
+       79:  102-block 2
+branch 120 taken 0 (fallthrough)
+branch 121 taken 79
+       79:  102-block 4
+branch 122 taken 0 (fallthrough)
+branch 123 taken 79
+      140:  102-block 10
+branch 124 taken 0 (fallthrough)
+branch 125 taken 140
+       40:  102-block 2
+branch 126 taken 0 (fallthrough)
+branch 127 taken 40
+       40:  102-block 4
+branch 128 taken 0 (fallthrough)
+branch 129 taken 40
+      584:  102-block 14
+branch 130 taken 0 (fallthrough)
+branch 131 taken 584
+     1024:  102-block 5
+branch 132 taken 0 (fallthrough)
+branch 133 taken 1024
+     4384:  102-block 2
+branch 134 taken 0 (fallthrough)
+branch 135 taken 4384
+     4384:  102-block 4
+branch 136 taken 0 (fallthrough)
+branch 137 taken 4384
+       11:  102-block 7
+branch 138 taken 0 (fallthrough)
+branch 139 taken 11
+    12607:  102-block 2
+branch 140 taken 0 (fallthrough)
+branch 141 taken 12607
+    %%%%%:  102-block 6
+branch 142 never executed (fallthrough)
+branch 143 never executed
+        6:  102-block 12
+branch 144 taken 0 (fallthrough)
+branch 145 taken 6
+     7219:  102-block 2
+branch 146 taken 0 (fallthrough)
+branch 147 taken 7219
+      717:  102-block 5
+branch 148 taken 0 (fallthrough)
+branch 149 taken 717
+      673:  102-block 8
+branch 150 taken 0 (fallthrough)
+branch 151 taken 673
+      133:  102-block 2
+branch 152 taken 0 (fallthrough)
+branch 153 taken 133
+    %%%%%:  102-block 6
+branch 154 never executed (fallthrough)
+branch 155 never executed
+      128:  102-block 12
+branch 156 taken 0 (fallthrough)
+branch 157 taken 128
+        2:  102-block 2
+branch 158 taken 0 (fallthrough)
+branch 159 taken 2
+    %%%%%:  102-block 5
+branch 160 never executed (fallthrough)
+branch 161 never executed
+    %%%%%:  102-block 10
+branch 162 never executed (fallthrough)
+branch 163 never executed
+        2:  102-block 2
+branch 164 taken 0 (fallthrough)
+branch 165 taken 2
+    %%%%%:  102-block 5
+branch 166 never executed (fallthrough)
+branch 167 never executed
+    15729:  102-block 2
+branch 168 taken 0 (fallthrough)
+branch 169 taken 15729
+     4923:  102-block 5
+branch 170 taken 0 (fallthrough)
+branch 171 taken 4923
+     7029:  102-block 11
+branch 172 taken 0 (fallthrough)
+branch 173 taken 7029
+    15732:  102-block 2
+branch 174 taken 0 (fallthrough)
+branch 175 taken 15732
+    15732:  102-block 4
+branch 176 taken 0 (fallthrough)
+branch 177 taken 15732
+    10178:  102-block 7
+branch 178 taken 0 (fallthrough)
+branch 179 taken 10178
+    16736:  102-block 14
+branch 180 taken 0 (fallthrough)
+branch 181 taken 16736
+    16736:  102-block 19
+branch 182 taken 0 (fallthrough)
+branch 183 taken 16736
+branch 184 taken 0 (fallthrough)
+branch 185 taken 11628
+    33472:  102-block 29
+branch 186 taken 0 (fallthrough)
+branch 187 taken 33472
+    58228:  102-block 3
+branch 188 taken 0 (fallthrough)
+branch 189 taken 58228
+        8:  102-block 5
+branch 190 taken 0 (fallthrough)
+branch 191 taken 8
+      416:  102-block 5
+branch 192 taken 0 (fallthrough)
+branch 193 taken 416
+        2:  102-block 9
+branch 194 taken 0 (fallthrough)
+branch 195 taken 2
+     5516:  102-block 13
+branch 196 taken 0 (fallthrough)
+branch 197 taken 5516
+    74512:  102-block 3
+branch 198 taken 0 (fallthrough)
+branch 199 taken 74512
+    10121:  102-block 3
+branch 200 taken 0 (fallthrough)
+branch 201 taken 10121
+        -:  103:    {
+    #####:  104:        std::abort();
+    %%%%%:  104-block 6
+call    0 never executed
+    %%%%%:  104-block 10
+call    1 never executed
+    %%%%%:  104-block 16
+call    2 never executed
+    %%%%%:  104-block 23
+call    3 never executed
+    %%%%%:  104-block 26
+call    4 never executed
+    %%%%%:  104-block 32
+call    5 never executed
+    %%%%%:  104-block 10
+call    6 never executed
+    %%%%%:  104-block 7
+call    7 never executed
+    %%%%%:  104-block 11
+call    8 never executed
+    %%%%%:  104-block 13
+call    9 never executed
+    %%%%%:  104-block 27
+call   10 never executed
+    %%%%%:  104-block 37
+call   11 never executed
+    %%%%%:  104-block 13
+call   12 never executed
+    %%%%%:  104-block 16
+call   13 never executed
+    %%%%%:  104-block 33
+call   14 never executed
+    %%%%%:  104-block 35
+call   15 never executed
+    %%%%%:  104-block 12
+call   16 never executed
+    %%%%%:  104-block 34
+call   17 never executed
+    %%%%%:  104-block 38
+call   18 never executed
+    %%%%%:  104-block 11
+call   19 never executed
+    %%%%%:  104-block 15
+call   20 never executed
+    %%%%%:  104-block 18
+call   21 never executed
+    %%%%%:  104-block 18
+call   22 never executed
+    %%%%%:  104-block 8
+call   23 never executed
+    %%%%%:  104-block 11
+call   24 never executed
+    %%%%%:  104-block 24
+call   25 never executed
+    %%%%%:  104-block 4
+call   26 never executed
+    %%%%%:  104-block 12
+call   27 never executed
+    %%%%%:  104-block 9
+call   28 never executed
+    %%%%%:  104-block 5
+call   29 never executed
+    %%%%%:  104-block 4
+call   30 never executed
+    %%%%%:  104-block 7
+call   31 never executed
+    %%%%%:  104-block 10
+call   32 never executed
+    %%%%%:  104-block 3
+call   33 never executed
+    %%%%%:  104-block 7
+call   34 never executed
+    %%%%%:  104-block 3
+call   35 never executed
+    %%%%%:  104-block 8
+call   36 never executed
+    %%%%%:  104-block 10
+call   37 never executed
+    %%%%%:  104-block 3
+call   38 never executed
+    %%%%%:  104-block 3
+call   39 never executed
+    %%%%%:  104-block 6
+call   40 never executed
+    %%%%%:  104-block 5
+call   41 never executed
+    %%%%%:  104-block 8
+call   42 never executed
+    %%%%%:  104-block 5
+call   43 never executed
+    %%%%%:  104-block 8
+call   44 never executed
+    %%%%%:  104-block 10
+call   45 never executed
+    %%%%%:  104-block 3
+call   46 never executed
+    %%%%%:  104-block 5
+call   47 never executed
+    %%%%%:  104-block 15
+call   48 never executed
+    %%%%%:  104-block 19
+call   49 never executed
+    %%%%%:  104-block 3
+call   50 never executed
+    %%%%%:  104-block 6
+call   51 never executed
+    %%%%%:  104-block 9
+call   52 never executed
+    %%%%%:  104-block 3
+call   53 never executed
+    %%%%%:  104-block 11
+call   54 never executed
+    %%%%%:  104-block 14
+call   55 never executed
+    %%%%%:  104-block 16
+call   56 never executed
+    %%%%%:  104-block 24
+call   57 never executed
+    %%%%%:  104-block 3
+call   58 never executed
+    %%%%%:  104-block 18
+call   59 never executed
+    %%%%%:  104-block 3
+call   60 never executed
+    %%%%%:  104-block 5
+call   61 never executed
+    %%%%%:  104-block 11
+call   62 never executed
+    %%%%%:  104-block 3
+call   63 never executed
+    %%%%%:  104-block 5
+call   64 never executed
+    %%%%%:  104-block 15
+call   65 never executed
+    %%%%%:  104-block 6
+call   66 never executed
+    %%%%%:  104-block 3
+call   67 never executed
+    %%%%%:  104-block 5
+call   68 never executed
+    %%%%%:  104-block 8
+call   69 never executed
+    %%%%%:  104-block 3
+call   70 never executed
+    %%%%%:  104-block 7
+call   71 never executed
+    %%%%%:  104-block 13
+call   72 never executed
+    %%%%%:  104-block 3
+call   73 never executed
+    %%%%%:  104-block 6
+call   74 never executed
+    %%%%%:  104-block 9
+call   75 never executed
+    %%%%%:  104-block 3
+call   76 never executed
+    %%%%%:  104-block 7
+call   77 never executed
+    %%%%%:  104-block 13
+call   78 never executed
+    %%%%%:  104-block 3
+call   79 never executed
+    %%%%%:  104-block 6
+call   80 never executed
+    %%%%%:  104-block 11
+call   81 never executed
+    %%%%%:  104-block 3
+call   82 never executed
+    %%%%%:  104-block 6
+call   83 never executed
+    %%%%%:  104-block 3
+call   84 never executed
+    %%%%%:  104-block 6
+call   85 never executed
+    %%%%%:  104-block 12
+call   86 never executed
+    %%%%%:  104-block 3
+call   87 never executed
+    %%%%%:  104-block 5
+call   88 never executed
+    %%%%%:  104-block 8
+call   89 never executed
+    %%%%%:  104-block 15
+call   90 never executed
+    %%%%%:  104-block 20
+call   91 never executed
+    %%%%%:  104-block 25
+call   92 never executed
+    %%%%%:  104-block 30
+call   93 never executed
+    %%%%%:  104-block 4
+call   94 never executed
+    %%%%%:  104-block 6
+call   95 never executed
+    %%%%%:  104-block 6
+call   96 never executed
+    %%%%%:  104-block 10
+call   97 never executed
+    %%%%%:  104-block 14
+call   98 never executed
+    %%%%%:  104-block 4
+call   99 never executed
+    %%%%%:  104-block 4
+call   100 never executed
+        -:  105:    }
+  742954*:  106:    return std::span<T>(array.data, array.capacity)[index];
+    %%%%%:  106-block 9
+branch  0 never executed (fallthrough)
+branch  1 never executed
+     2032:  106-block 9
+branch  2 taken 1419 (fallthrough)
+branch  3 taken 613
+     3756:  106-block 3
+branch  4 taken 3756 (fallthrough)
+branch  5 taken 0
+      342:  106-block 7
+       38:  106-block 11
+       76:  106-block 17
+      418:  106-block 24
+      836:  106-block 27
+       38:  106-block 33
+       11:  106-block 11
+branch  6 taken 0 (fallthrough)
+branch  7 taken 11
+     5474:  106-block 18
+call    8 returned 5474
+     1328:  106-block 12
+branch  9 taken 40 (fallthrough)
+branch 10 taken 1288
+       76:  106-block 3
+branch 11 taken 76 (fallthrough)
+branch 12 taken 0
+      544:  106-block 3
+branch 13 taken 482 (fallthrough)
+branch 14 taken 62
+   175336:  106-block 3
+branch 15 taken 68724 (fallthrough)
+branch 16 taken 106612
+    %%%%%:  106-block 8
+call   17 never executed
+    %%%%%:  106-block 12
+branch 18 never executed (fallthrough)
+branch 19 never executed
+    %%%%%:  106-block 14
+call   20 never executed
+      123:  106-block 28
+branch 21 taken 70 (fallthrough)
+branch 22 taken 53
+     5610:  106-block 38
+call   23 returned 5610
+    15781:  106-block 14
+branch 24 taken 2 (fallthrough)
+branch 25 taken 15779
+        2:  106-block 17
+branch 26 taken 1 (fallthrough)
+branch 27 taken 1
+    15779:  106-block 34
+branch 28 taken 0 (fallthrough)
+branch 29 taken 15779
+    15779:  106-block 36
+call   30 returned 15779
+    27184:  106-block 13
+branch 31 taken 27184 (fallthrough)
+branch 32 taken 0
+    26877:  106-block 35
+call   33 returned 26877
+    %%%%%:  106-block 39
+     3654:  106-block 12
+call   34 returned 3654
+       50:  106-block 16
+        1:  106-block 19
+branch 35 taken 0 (fallthrough)
+branch 36 taken 1
+     3657:  106-block 19
+call   37 returned 3657
+       85:  106-block 9
+    11145:  106-block 12
+    %%%%%:  106-block 25
+call   38 never executed
+    11139:  106-block 5
+branch 39 taken 66 (fallthrough)
+branch 40 taken 11073
+       11:  106-block 13
+    11989:  106-block 10
+        1:  106-block 6
+call   41 returned 1
+     4396:  106-block 5
+call   42 returned 4396
+     4396:  106-block 8
+     4396:  106-block 11
+branch 43 taken 4396 (fallthrough)
+branch 44 taken 0
+     4407:  106-block 4
+branch 45 taken 4365 (fallthrough)
+branch 46 taken 42
+     4365:  106-block 8
+branch 47 taken 0 (fallthrough)
+branch 48 taken 4365
+       85:  106-block 4
+branch 49 taken 0 (fallthrough)
+branch 50 taken 85
+       85:  106-block 9
+branch 51 taken 0 (fallthrough)
+branch 52 taken 85
+       85:  106-block 11
+branch 53 taken 79 (fallthrough)
+branch 54 taken 6
+       79:  106-block 4
+call   55 returned 79
+       79:  106-block 4
+      140:  106-block 7
+branch 56 taken 140 (fallthrough)
+branch 57 taken 0
+    %%%%%:  106-block 6
+      140:  106-block 9
+call   58 returned 140
+      164:  106-block 6
+branch 59 taken 85 (fallthrough)
+branch 60 taken 79
+       85:  106-block 9
+branch 61 taken 0 (fallthrough)
+branch 62 taken 85
+       85:  106-block 11
+    11989:  106-block 4
+branch 63 taken 0 (fallthrough)
+branch 64 taken 11989
+    11989:  106-block 6
+branch 65 taken 2 (fallthrough)
+branch 66 taken 11987
+        2:  106-block 16
+    11989:  106-block 20
+branch 67 taken 5354 (fallthrough)
+branch 68 taken 6635
+    %%%%%:  106-block 4
+    %%%%%:  106-block 7
+call   69 never executed
+    %%%%%:  106-block 10
+call   70 never executed
+    11989:  106-block 4
+branch 71 taken 40 (fallthrough)
+branch 72 taken 11949
+    11989:  106-block 12
+branch 73 taken 2
+branch 74 taken 11987
+        2:  106-block 15
+branch 75 taken 0 (fallthrough)
+branch 76 taken 2
+    11989:  106-block 25
+branch 77 taken 133 (fallthrough)
+branch 78 taken 11856
+     4486:  106-block 3
+branch 79 taken 4486 (fallthrough)
+branch 80 taken 0
+      161:  106-block 4
+branch 81 taken 0 (fallthrough)
+branch 82 taken 161
+      161:  106-block 19
+branch 83 taken 161 (fallthrough)
+branch 84 taken 0
+       79:  106-block 4
+branch 85 taken 0 (fallthrough)
+branch 86 taken 79
+       79:  106-block 6
+branch 87 taken 79
+branch 88 taken 0
+      140:  106-block 12
+       40:  106-block 4
+branch 89 taken 0 (fallthrough)
+branch 90 taken 40
+       40:  106-block 6
+branch 91 taken 0 (fallthrough)
+branch 92 taken 40
+      584:  106-block 16
+     1024:  106-block 7
+     4384:  106-block 4
+branch 93 taken 0 (fallthrough)
+branch 94 taken 4384
+     4384:  106-block 6
+branch 95 taken 11 (fallthrough)
+branch 96 taken 4373
+       11:  106-block 9
+    12607:  106-block 4
+branch 97 taken 4365 (fallthrough)
+branch 98 taken 8242
+     4365:  106-block 10
+        6:  106-block 14
+     7219:  106-block 4
+branch 99 taken 717 (fallthrough)
+branch 100 taken 6502
+      717:  106-block 7
+branch 101 taken 673 (fallthrough)
+branch 102 taken 44
+      673:  106-block 10
+      133:  106-block 4
+branch 103 taken 133 (fallthrough)
+branch 104 taken 0
+      133:  106-block 10
+      128:  106-block 14
+        2:  106-block 4
+branch 105 taken 0 (fallthrough)
+branch 106 taken 2
+    %%%%%:  106-block 12
+        2:  106-block 4
+branch 107 taken 0 (fallthrough)
+branch 108 taken 2
+    %%%%%:  106-block 7
+    15729:  106-block 4
+branch 109 taken 4923 (fallthrough)
+branch 110 taken 10806
+    10806:  106-block 9
+     7029:  106-block 13
+    15732:  106-block 4
+branch 111 taken 0 (fallthrough)
+branch 112 taken 15732
+    15732:  106-block 6
+branch 113 taken 10178 (fallthrough)
+branch 114 taken 5554
+    10178:  106-block 9
+    16736:  106-block 16
+    16736:  106-block 21
+branch 115 taken 11707 (fallthrough)
+branch 116 taken 5029
+    11628:  106-block 26
+    33472:  106-block 31
+branch 117 taken 21883 (fallthrough)
+branch 118 taken 11589
+      128:  106-block 40
+branch 119 taken 60 (fallthrough)
+branch 120 taken 68
+    58228:  106-block 5
+branch 121 taken 36084 (fallthrough)
+branch 122 taken 22144
+        8:  106-block 7
+branch 123 taken 7 (fallthrough)
+branch 124 taken 1
+      416:  106-block 7
+branch 125 taken 7 (fallthrough)
+branch 126 taken 409
+        2:  106-block 9
+branch 127 taken 0 (fallthrough)
+branch 128 taken 2
+        2:  106-block 11
+branch 129 taken 2 (fallthrough)
+branch 130 taken 0
+     5516:  106-block 15
+call   131 returned 5516
+    74512:  106-block 5
+branch 132 taken 59121 (fallthrough)
+branch 133 taken 15391
+    10121:  106-block 5
+    12763:  106-block 3
+        -:  107:}
+        -:  108:
+        -:  109:template <class T>
+        -:  110:inline auto checked_at(const mmap_array_t<T>& array, std::size_t index) noexcept -> const T&
+        -:  111:{
+   198701:  112:    if (index >= array.capacity)
+    23042:  112-block 8
+branch  0 taken 0 (fallthrough)
+branch  1 taken 23042
+    35031:  112-block 2
+branch  2 taken 0 (fallthrough)
+branch  3 taken 35031
+      326:  112-block 3
+branch  4 taken 0 (fallthrough)
+branch  5 taken 326
+   140300:  112-block 3
+branch  6 taken 0 (fallthrough)
+branch  7 taken 140300
+        2:  112-block 3
+branch  8 taken 0 (fallthrough)
+branch  9 taken 2
+        -:  113:    {
+    #####:  114:        std::abort();
+    %%%%%:  114-block 9
+call    0 never executed
+    %%%%%:  114-block 3
+call    1 never executed
+    %%%%%:  114-block 4
+call    2 never executed
+    %%%%%:  114-block 4
+call    3 never executed
+    %%%%%:  114-block 4
+call    4 never executed
+        -:  115:    }
+   303709:  116:    return std::span<const T>(array.data, array.capacity)[index];
+       54:  116-block 3
+branch  0 taken 10 (fallthrough)
+branch  1 taken 44
+    23042:  116-block 10
+    35031:  116-block 4
+branch  2 taken 19425 (fallthrough)
+branch  3 taken 15606
+      326:  116-block 5
+   140300:  116-block 5
+branch  4 taken 113414 (fallthrough)
+branch  5 taken 26886
+   104954:  116-block 5
+branch  6 taken 104954 (fallthrough)
+branch  7 taken 0
+        2:  116-block 5
+branch  8 taken 0 (fallthrough)
+branch  9 taken 2
+        -:  117:}
+        -:  118:
+        -:  119:enum class path_t : std::uint8_t
+        -:  120:{
+        -:  121:    slab,
+        -:  122:    bump,
+        -:  123:    large,
+        -:  124:    huge,
+        -:  125:    handler
+        -:  126:};
+        -:  127:
+        -:  128:struct pool_t
+        -:  129:{
+        -:  130:    std::size_t active_head = kNoIndex;
+        -:  131:    std::size_t cached_head = kNoIndex;
+        -:  132:    std::size_t class_bytes = 0;
+        -:  133:    std::size_t base_alignment = 0;
+        -:  134:    std::size_t slabs = 0;
+        -:  135:    std::size_t free_slots = 0;
+        -:  136:    bool secret = false;
+        -:  137:    bool initialized = false;
+        -:  138:};
+        -:  139:
+        -:  140:struct chunk_mapping_t
+        -:  141:{
+        -:  142:    std::byte* data = nullptr;
+        -:  143:    std::byte* map_base = nullptr;
+        -:  144:    std::size_t bytes = 0;
+        -:  145:    std::size_t map_len = 0;
+        -:  146:    std::size_t alignment = 0;
+        -:  147:    bool secret = false;
+        -:  148:};
+        -:  149:
+        -:  150:struct chunk_layout_t
+        -:  151:{
+        -:  152:    std::size_t slab_head = kNoIndex;
+        -:  153:    std::size_t slab_count = 0;
+        -:  154:    std::size_t empty_slabs = 0;
+        -:  155:    std::size_t segment_count = 0;
+        -:  156:    std::size_t free_segments = 0;
+        -:  157:    std::size_t want = 0;
+        -:  158:    std::size_t range_index = kNoIndex;
+        -:  159:    std::size_t bump_used = 0;
+        -:  160:    std::size_t in_use = 0; // bytes of map_len currently charged to bytes_in_use
+        -:  161:    std::size_t bump_generation = 0;
+        -:  162:    std::size_t hot_owner = kNoIndex;
+        -:  163:};
+        -:  164:
+        -:  165:struct chunk_links_t
+        -:  166:{
+        -:  167:    std::size_t pool_index = kNoIndex;
+        -:  168:    std::size_t class_index = kNoIndex;
+        -:  169:    std::size_t bump_next = kNoIndex;
+        -:  170:    std::size_t next_free = kNoIndex;
+        -:  171:    std::size_t prev_cached = kNoIndex;
+        -:  172:    std::size_t next_cached = kNoIndex;
+        -:  173:    segment_origin_t origin = segment_origin_t::root_chunk;
+        -:  174:    bool cached = false;
+        -:  175:    bool active = false;
+        -:  176:};
+        -:  177:
+        -:  178:struct chunk_t
+        -:  179:{
+        -:  180:    chunk_mapping_t mapping{};
+        -:  181:    chunk_layout_t layout{};
+        -:  182:    chunk_links_t links{};
+        -:  183:};
+        -:  184:
+        -:  185:struct slab_t
+        -:  186:{
+        -:  187:    std::byte* data = nullptr;
+        -:  188:    std::size_t bytes = 0;
+        -:  189:    std::size_t slot_bytes = 0;
+        -:  190:    std::size_t slot_count = 0;
+        -:  191:    std::size_t free_count = 0;
+        -:  192:    std::size_t free_head = kNoOffset;
+        -:  193:    std::size_t class_index = 0;
+        -:  194:    std::size_t pool_index = kNoIndex;
+        -:  195:    std::size_t chunk_index = kNoIndex;
+        -:  196:    std::size_t prev_active = kNoIndex;
+        -:  197:    std::size_t next_active = kNoIndex;
+        -:  198:    std::size_t chunk_next = kNoIndex;
+        -:  199:    bool secret = false;
+        -:  200:    bool linked = false;
+        -:  201:    bool active = false;
+        -:  202:};
+        -:  203:
+        -:  204:struct large_seg_t
+        -:  205:{
+        -:  206:    std::byte* base = nullptr;
+        -:  207:    std::size_t bytes = 0;
+        -:  208:    std::size_t chunk_index = kNoIndex;
+        -:  209:    std::size_t next_free = kNoIndex;
+        -:  210:    bool in_use = false;
+        -:  211:    bool active = false;
+        -:  212:    bool secret = false;
+        -:  213:};
+        -:  214:
+        -:  215:struct large_bucket_t
+        -:  216:{
+        -:  217:    std::size_t want = 0;
+        -:  218:    std::size_t head = kNoIndex;
+        -:  219:    std::size_t count = 0;
+        -:  220:    bool secret = false;
+        -:  221:    bool active = false;
+        -:  222:    bool tombstone = false;
+        -:  223:};
+        -:  224:
+        -:  225:struct record_t
+        -:  226:{
+        -:  227:    std::byte* ptr = nullptr;
+        -:  228:    std::size_t owner_index = kNoIndex;
+        -:  229:    std::size_t owner_epoch = 0;
+        -:  230:    std::size_t requested = 0;
+        -:  231:    std::size_t charged = 0;
+        -:  232:    std::size_t alignment = 0;
+        -:  233:    std::size_t epoch = 0;
+        -:  234:    std::size_t canary = 0;
+        -:  235:    std::size_t slab_index = kNoIndex;
+        -:  236:    std::size_t seg_index = kNoIndex;
+        -:  237:    std::size_t chunk_index = kNoIndex;
+        -:  238:    std::size_t handler_index = kNoIndex;
+        -:  239:    std::size_t next_secret = kNoIndex;
+        -:  240:    std::size_t prev_secret = kNoIndex;
+        -:  241:    std::size_t next_owner = kNoIndex;
+        -:  242:    std::size_t prev_owner = kNoIndex;
+        -:  243:    path_t path = path_t::slab;
+        -:  244:    bool secret = false;
+        -:  245:    bool occupied = false;
+        -:  246:};
+        -:  247:
+        -:  248:struct handler_rec_t
+        -:  249:{
+        -:  250:    std::byte* ptr = nullptr;
+        -:  251:    std::size_t bytes = 0;
+        -:  252:    std::size_t alignment = 0;
+        -:  253:    bool secret = false;
+        -:  254:    bool active = false;
+        -:  255:    bool tombstone = false;
+        -:  256:    void (*release)(segment_t&) noexcept = nullptr;
+        -:  257:};
+        -:  258:
+        -:  259:// Sorted, non-overlapping secret address range in the root's compact table.
+        -:  260:struct secret_range_t
+        -:  261:{
+        -:  262:    std::uintptr_t begin = 0;
+        -:  263:    std::uintptr_t end = 0;
+        -:  264:};
+        -:  265:
+        -:  266:struct owner_rec_t
+        -:  267:{
+        -:  268:    const core_handle_t* id = nullptr;
+        -:  269:    core_handle_t* handle = nullptr;
+        -:  270:    std::thread::id owner_tid;
+        -:  271:    std::size_t epoch = 0;
+        -:  272:    std::size_t record_head = kNoIndex;
+        -:  273:    core_owner_kind_t kind = core_owner_kind_t::root;
+        -:  274:    bool active = false;
+        -:  275:    bool tombstone = false;
+        -:  276:};
+        -:  277:
+        -:  278:struct id_entry_t
+        -:  279:{
+        -:  280:    const core_handle_t* id = nullptr;
+        -:  281:    std::size_t owner_index = kNoIndex;
+        -:  282:    bool active = false;
+        -:  283:    bool tombstone = false;
+        -:  284:};
+        -:  285:
+        -:  286:struct alloc_entry_t
+        -:  287:{
+        -:  288:    const core_handle_t* id = nullptr;
+        -:  289:    std::byte* ptr = nullptr;
+        -:  290:    std::size_t bytes = 0;
+        -:  291:    std::size_t alignment = 0;
+        -:  292:    std::size_t epoch = 0;
+        -:  293:    std::size_t canary = 0;
+        -:  294:    bool secret = false;
+        -:  295:    bool active = false;
+        -:  296:    bool tombstone = false;
+        -:  297:};
+        -:  298:
+        -:  299:struct canary_entry_t
+        -:  300:{
+        -:  301:    const std::byte* ptr = nullptr;
+        -:  302:    std::size_t bytes = 0;
+        -:  303:    std::size_t canary = 0;
+        -:  304:    bool active = false;
+        -:  305:    bool tombstone = false;
+        -:  306:};
+        -:  307:
+        -:  308:struct secret_slot_t
+        -:  309:{
+        -:  310:    std::size_t slab_index = kNoIndex;
+        -:  311:    std::size_t offset = 0;
+        -:  312:};
+        -:  313:
+        -:  314:// Root-owned stable slot for one owner's published hot state. Slots are inline
+        -:  315:// in the root's mmap'd core_state_t (never relocated), so hot paths publish
+        -:  316:// with atomics while cold paths read them under the root lock. No thread ever
+        -:  317:// reads or writes another thread's stack core_handle_t hot fields.
+        -:  318:struct alignas(kCacheLineBytes) hot_owner_atomic_t
+        -:  319:{
+        -:  320:    std::atomic<std::size_t> live_bytes{0};
+        -:  321:    std::atomic<std::size_t> pending_allocs{0};
+        -:  322:    std::atomic<std::size_t> pending_deallocs{0};
+        -:  323:    std::size_t reserved_bytes = 0; // root-lock only
+        -:  324:};
+        -:  325:
+        -:  326:#ifdef MICRO_MEMORY_DEBUG
+        -:  327:// Core-owned instrumentation counters; no globals. Counts synchronization
+        -:  328:// acquisitions (mutex lock, spin test_and_set), mapping syscalls and
+        -:  329:// unoptimisable zeroing calls. Atomic so publishing before a lock or after
+        -:  330:// unlock is race-free. Publication stores to hot_owner_atomic_t are not
+        -:  331:// acquisitions.
+        -:  332:struct core_debug_counters_atomic_t
+        -:  333:{
+        -:  334:    std::atomic<std::size_t> lock_acquisitions{0};
+        -:  335:    std::atomic<std::size_t> atomic_acquisitions{0};
+        -:  336:    std::atomic<std::size_t> bzero_calls{0};
+        -:  337:    std::atomic<std::size_t> mmap_calls{0};
+        -:  338:    std::atomic<std::size_t> munmap_calls{0};
+        -:  339:
+        -:  340:    [[nodiscard]] auto snapshot() const noexcept -> core_debug_counters_t
+        -:  341:    {
+        -:  342:        return {.lock_acquisitions = lock_acquisitions.load(),
+        -:  343:                .atomic_acquisitions = atomic_acquisitions.load(),
+        -:  344:                .bzero_calls = bzero_calls.load(),
+        -:  345:                .mmap_calls = mmap_calls.load(),
+        -:  346:                .munmap_calls = munmap_calls.load()};
+        -:  347:    }
+        -:  348:};
+        -:  349:#endif
+        -:  350:
+        -:  351:struct core_root_meta_t
+        -:  352:{
+        -:  353:    core_handle_t* root_handle = nullptr;
+        -:  354:    std::byte* sync_storage = nullptr;
+        -:  355:    sync_members<lock_free_t>* lock_free_sync = nullptr;
+        -:  356:    sync_members<thread_safe_t>* thread_safe_sync = nullptr;
+        -:  357:    std::size_t sync_bytes = 0;
+        -:  358:    sync_kind_t sync_kind = sync_kind_t::single_thread;
+        -:  359:    std::size_t root_mmap_bytes = 0;
+        -:  360:    std::size_t page_size = 0;
+        -:  361:    std::size_t epoch_counter = 0;
+        -:  362:    std::size_t live_children = 0;
+        -:  363:    std::size_t next_chunk_bytes = 0;
+        -:  364:};
+        -:  365:
+        -:  366:struct core_arrays_t
+        -:  367:{
+        -:  368:    mmap_array_t<std::size_t> classes{};
+        -:  369:    mmap_array_t<pool_t> pools{};
+        -:  370:    mmap_array_t<chunk_t> chunks{};
+        -:  371:    mmap_array_t<slab_t> slabs{};
+        -:  372:    mmap_array_t<large_seg_t> segments{};
+        -:  373:    mmap_array_t<large_bucket_t> large_buckets{};
+        -:  374:    mmap_array_t<record_t> records{};
+        -:  375:    mmap_array_t<handler_rec_t> handlers{};
+        -:  376:    mmap_array_t<handler_rec_t> side_handlers{};
+        -:  377:    mmap_array_t<secret_range_t> ranges{};
+        -:  378:    mmap_array_t<owner_rec_t> owners{};
+        -:  379:    mmap_array_t<id_entry_t> id_map{};
+        -:  380:    mmap_array_t<alloc_entry_t> debug_allocs{};
+        -:  381:    mmap_array_t<canary_entry_t> debug_canaries{};
+        -:  382:    mmap_array_t<secret_slot_t> secret_slots{};
+        -:  383:    mmap_array_t<std::size_t> free_chunks{};
+        -:  384:    mmap_array_t<std::size_t> free_slabs{};
+        -:  385:    mmap_array_t<std::size_t> free_segments{};
+        -:  386:    mmap_array_t<std::size_t> free_owners{};
+        -:  387:};
+        -:  388:
+        -:  389:struct core_hot_state_t
+        -:  390:{
+        -:  391:    std::array<hot_owner_atomic_t, kHotAtomicSlots> hot_atomics{};
+        -:  392:};
+        -:  393:
+        -:  394:struct core_counters_t
+        -:  395:{
+        -:  396:    std::size_t bytes_mmap = 0;
+        -:  397:    std::size_t bytes_in_use = 0;
+        -:  398:    std::size_t bytes_cached = 0;
+        -:  399:    std::size_t metadata_bytes = 0;
+        -:  400:    std::size_t heap_bytes = 0;
+        -:  401:    std::size_t peak_resident = 0;
+        -:  402:    std::size_t chunk_count = 0;
+        -:  403:    std::size_t slab_count = 0;
+        -:  404:    std::size_t allocations = 0;
+        -:  405:    std::size_t deallocations = 0;
+        -:  406:#ifdef MICRO_MEMORY_DEBUG
+        -:  407:    core_debug_counters_atomic_t debug_counters{};
+        -:  408:#endif
+        -:  409:};
+        -:  410:
+        -:  411:struct core_state_t
+        -:  412:{
+        -:  413:    memory_config_t config{};
+        -:  414:    core_root_meta_t root{};
+        -:  415:    core_arrays_t arrays{};
+        -:  416:    core_hot_state_t hot{};
+        -:  417:    core_counters_t counters{};
+        -:  418:};
+        -:  419:
+        -:  420:inline constexpr std::size_t kLockFreeOwnershipBudget = 64;
+        -:  421:
+        -:  422:// Core state is root-owned: the root's compile-time Policy selects its
+        -:  423:// synchronization. single_thread_t takes no lock; lock_free_t transfers
+        -:  424:// ownership with a bounded atomic acquisition (atomics only, no unbounded spin
+        -:  425:// and no mutex); thread_safe_t uses the root's std::mutex. A child resource
+        -:  426:// never inherits the root's lock on its private hot path. Contention beyond the
+        -:  427:// bounded budget is a hard contract violation, never a silent fallback to a
+        -:  428:// locked path.
+        -:  429:class spin_guard_t
+        -:  430:{
+        -:  431:  public:
+function micro::memory::detail::spin_guard_t::spin_guard_t(micro::memory::detail::core_state_t&) called 0 returned 0% blocks executed 0%
+    #####:  432:    explicit spin_guard_t(core_state_t& state) noexcept
+    #####:  433:        : spin_guard_t(state, state.root.lock_free_sync->spin)
+        -:  434:    {
+    #####:  435:    }
+        -:  436:
+        -:  437:    spin_guard_t(core_state_t& state, std::atomic_flag& flag) noexcept
+    #####:  438:        : flag_(flag), held_(acquire(state, flag))
+    %%%%%:  438-block 2
+call    0 never executed
+        -:  439:    {
+        -:  440:    }
+        -:  441:
+        -:  442:    spin_guard_t(const spin_guard_t&) = delete;
+        -:  443:    auto operator=(const spin_guard_t&) -> spin_guard_t& = delete;
+        -:  444:    spin_guard_t(spin_guard_t&&) = delete;
+        -:  445:    auto operator=(spin_guard_t&&) -> spin_guard_t& = delete;
+        -:  446:
+function micro::memory::detail::spin_guard_t::~spin_guard_t() called 0 returned 0% blocks executed 0%
+    #####:  447:    ~spin_guard_t()
+        -:  448:    {
+    #####:  449:        if (held_)
+    %%%%%:  449-block 2
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  450:        {
+    #####:  451:            flag_.clear();
+    %%%%%:  451-block 3
+        -:  452:        }
+    #####:  453:    }
+        -:  454:
+        -:  455:  private:
+function micro::memory::detail::spin_guard_t::acquire(micro::memory::detail::core_state_t&, std::atomic_flag&) called 0 returned 0% blocks executed 0%
+    #####:  456:    [[nodiscard]] auto acquire(core_state_t& state, std::atomic_flag& flag) noexcept -> bool
+        -:  457:    {
+    #####:  458:        for (std::size_t attempt = 0; attempt < kLockFreeOwnershipBudget; ++attempt)
+    %%%%%:  458-block 2
+    %%%%%:  458-block 5
+    %%%%%:  458-block 6
+branch  0 never executed
+branch  1 never executed (fallthrough)
+        -:  459:        {
+        -:  460:#ifdef MICRO_MEMORY_DEBUG
+        -:  461:            state.counters.debug_counters.atomic_acquisitions.fetch_add(1);
+        -:  462:#endif
+    #####:  463:            if (!flag.test_and_set())
+    %%%%%:  463-block 3
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  464:            {
+        -:  465:#ifdef MICRO_MEMORY_DEBUG
+        -:  466:                state.counters.debug_counters.lock_acquisitions.fetch_add(1);
+        -:  467:#endif
+    #####:  468:                state.root.lock_free_sync->spin_owner.store(std::this_thread::get_id());
+    %%%%%:  468-block 4
+    #####:  469:                return true;
+    %%%%%:  469-block 4
+        -:  470:            }
+        -:  471:        }
+    #####:  472:        std::abort();
+        -:  473:    }
+        -:  474:
+        -:  475:    std::atomic_flag& flag_;
+        -:  476:    bool held_;
+        -:  477:};
+        -:  478:
+        -:  479:[[nodiscard]] inline auto total_mapped(const core_state_t& state) noexcept -> std::size_t
+        -:  480:{
+    13327:  481:    return state.counters.bytes_mmap + state.counters.metadata_bytes;
+        -:  482:}
+        -:  483:
+function micro::memory::detail::can_map(micro::memory::detail::core_state_t&, unsigned long) called 4734 returned 100% blocks executed 100%
+     4734:  484:[[nodiscard]] inline auto can_map(core_state_t& state, std::size_t length) noexcept -> bool
+        -:  485:{
+     4734:  486:    const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
+     4734:  487:    return length != 0 && mapped < state.config.max_rss_bytes &&
+     4734:  487-block 2
+branch  0 taken 4661 (fallthrough)
+branch  1 taken 73
+     4661:  487-block 3
+branch  2 taken 4661 (fallthrough)
+branch  3 taken 0
+     4661:  488:           length <= state.config.max_rss_bytes - mapped;
+     4661:  488-block 4
+branch  0 taken 0 (fallthrough)
+branch  1 taken 4661
+        -:  489:}
+        -:  490:
+        -:  491:template <class T>
+      843:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+      843:  494:    if (!can_map(state, length))
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+      843:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+      843:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+      843:  507:    state.counters.metadata_bytes += length;
+      843:  508:    return base;
+        -:  509:}
+------------------
+micro::memory::detail::canary_entry_t* micro::memory::detail::map_typed<micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::canary_entry_t* micro::memory::detail::map_typed<micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::alloc_entry_t* micro::memory::detail::map_typed<micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::alloc_entry_t* micro::memory::detail::map_typed<micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::secret_range_t* micro::memory::detail::map_typed<micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::secret_range_t* micro::memory::detail::map_typed<micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::pool_t* micro::memory::detail::map_typed<micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::pool_t* micro::memory::detail::map_typed<micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::handler_rec_t* micro::memory::detail::map_typed<micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::handler_rec_t* micro::memory::detail::map_typed<micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, unsigned long) called 76 returned 100% blocks executed 100%
+       76:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       76:  494:    if (!can_map(state, length))
+       76:  494-block 2
+branch  0 taken 76 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       76:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       76:  499-block 3
+call    0 returned 76
+       76:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 76 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       76:  507:    state.counters.metadata_bytes += length;
+       76:  508:    return base;
+       76:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::secret_slot_t* micro::memory::detail::map_typed<micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::secret_slot_t* micro::memory::detail::map_typed<micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, unsigned long) called 48 returned 100% blocks executed 100%
+       48:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       48:  494:    if (!can_map(state, length))
+       48:  494-block 2
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       48:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       48:  499-block 3
+call    0 returned 48
+       48:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       48:  507:    state.counters.metadata_bytes += length;
+       48:  508:    return base;
+       48:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::large_bucket_t* micro::memory::detail::map_typed<micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::large_bucket_t* micro::memory::detail::map_typed<micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::large_seg_t* micro::memory::detail::map_typed<micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::large_seg_t* micro::memory::detail::map_typed<micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, unsigned long) called 38 returned 100% blocks executed 100%
+       38:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       38:  494:    if (!can_map(state, length))
+       38:  494-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       38:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       38:  499-block 3
+call    0 returned 38
+       38:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       38:  507:    state.counters.metadata_bytes += length;
+       38:  508:    return base;
+       38:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::slab_t* micro::memory::detail::map_typed<micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::slab_t* micro::memory::detail::map_typed<micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, unsigned long) called 53 returned 100% blocks executed 100%
+       53:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       53:  494:    if (!can_map(state, length))
+       53:  494-block 2
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       53:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       53:  499-block 3
+call    0 returned 53
+       53:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       53:  507:    state.counters.metadata_bytes += length;
+       53:  508:    return base;
+       53:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::chunk_t* micro::memory::detail::map_typed<micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::chunk_t* micro::memory::detail::map_typed<micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, unsigned long) called 51 returned 100% blocks executed 100%
+       51:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       51:  494:    if (!can_map(state, length))
+       51:  494-block 2
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       51:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       51:  499-block 3
+call    0 returned 51
+       51:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       51:  507:    state.counters.metadata_bytes += length;
+       51:  508:    return base;
+       51:  508-block 5
+        -:  509:}
+------------------
+unsigned long* micro::memory::detail::map_typed<unsigned long>(micro::memory::detail::core_state_t&, unsigned long):
+function unsigned long* micro::memory::detail::map_typed<unsigned long>(micro::memory::detail::core_state_t&, unsigned long) called 242 returned 100% blocks executed 100%
+      242:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+      242:  494:    if (!can_map(state, length))
+      242:  494-block 2
+branch  0 taken 242 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+      242:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+      242:  499-block 3
+call    0 returned 242
+      242:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 242 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+      242:  507:    state.counters.metadata_bytes += length;
+      242:  508:    return base;
+      242:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::owner_rec_t* micro::memory::detail::map_typed<micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::owner_rec_t* micro::memory::detail::map_typed<micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, unsigned long) called 46 returned 100% blocks executed 100%
+       46:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       46:  494:    if (!can_map(state, length))
+       46:  494-block 2
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       46:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       46:  499-block 3
+call    0 returned 46
+       46:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       46:  507:    state.counters.metadata_bytes += length;
+       46:  508:    return base;
+       46:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::id_entry_t* micro::memory::detail::map_typed<micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::id_entry_t* micro::memory::detail::map_typed<micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, unsigned long) called 45 returned 100% blocks executed 100%
+       45:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       45:  494:    if (!can_map(state, length))
+       45:  494-block 2
+branch  0 taken 45 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       45:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       45:  499-block 3
+call    0 returned 45
+       45:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 45 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       45:  507:    state.counters.metadata_bytes += length;
+       45:  508:    return base;
+       45:  508-block 5
+        -:  509:}
+------------------
+micro::memory::detail::record_t* micro::memory::detail::map_typed<micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, unsigned long):
+function micro::memory::detail::record_t* micro::memory::detail::map_typed<micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, unsigned long) called 54 returned 100% blocks executed 100%
+       54:  492:[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  493:{
+       54:  494:    if (!can_map(state, length))
+       54:  494-block 2
+branch  0 taken 54 (fallthrough)
+branch  1 taken 0
+        -:  495:    {
+        -:  496:        return nullptr;
+        -:  497:    }
+        -:  498:    auto* base = static_cast<T*>(
+       54:  499:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+       54:  499-block 3
+call    0 returned 54
+       54:  500:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 54 (fallthrough)
+branch  1 taken 0
+        -:  501:    {
+        -:  502:        return nullptr;
+        -:  503:    }
+        -:  504:#ifdef MICRO_MEMORY_DEBUG
+        -:  505:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  506:#endif
+       54:  507:    state.counters.metadata_bytes += length;
+       54:  508:    return base;
+       54:  508-block 5
+        -:  509:}
+------------------
+        -:  510:
+        -:  511:template <class T>
+function std::byte* micro::memory::detail::map_pool_typed<std::byte>(micro::memory::detail::core_state_t&, unsigned long) called 3891 returned 100% blocks executed 100%
+     3891:  512:[[nodiscard]] inline auto map_pool_typed(core_state_t& state, std::size_t length) noexcept -> T*
+        -:  513:{
+     3891:  514:    if (!can_map(state, length))
+     3891:  514-block 2
+branch  0 taken 3818 (fallthrough)
+branch  1 taken 73
+        -:  515:    {
+        -:  516:        return nullptr;
+        -:  517:    }
+        -:  518:    auto* base = static_cast<T*>(
+     3818:  519:        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+     3818:  519-block 3
+call    0 returned 3818
+     3818:  520:    if (static_cast<void*>(base) == MAP_FAILED)
+branch  0 taken 3818 (fallthrough)
+branch  1 taken 0
+        -:  521:    {
+        -:  522:        return nullptr;
+        -:  523:    }
+        -:  524:#ifdef MICRO_MEMORY_DEBUG
+        -:  525:    state.counters.debug_counters.mmap_calls.fetch_add(1);
+        -:  526:#endif
+     3818:  527:    state.counters.bytes_mmap += length;
+     3818:  528:    return base;
+     3818:  528-block 5
+        -:  529:}
+        -:  530:
+        -:  531:[[nodiscard]] inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
+        -:  532:{
+        -:  533:    return map_typed<std::byte>(state, length);
+        -:  534:}
+        -:  535:
+        -:  536:[[nodiscard]] inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept
+        -:  537:    -> std::byte*
+        -:  538:{
+    3891*:  539:    return map_pool_typed<std::byte>(state, length);
+     3730:  539-block 13
+call    0 returned 3730
+    %%%%%:  539-block 19
+call    1 never executed
+      161:  539-block 13
+call    2 returned 161
+        -:  540:}
+        -:  541:
+        -:  542:template <class T>
+      843:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+      843:  545:    if (base == nullptr || length == 0)
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+      843:  549:    if (length > state.counters.metadata_bytes)
+        -:  550:    {
+    #####:  551:        std::abort();
+        -:  552:    }
+      843:  553:    (void)::munmap(base, length);
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+      843:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::canary_entry_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::canary_entry_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::alloc_entry_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::alloc_entry_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, micro::memory::detail::secret_range_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, micro::memory::detail::secret_range_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, micro::memory::detail::pool_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, micro::memory::detail::pool_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::handler_rec_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::handler_rec_t*, unsigned long) called 76 returned 100% blocks executed 83%
+       76:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       76:  545:    if (base == nullptr || length == 0)
+       76:  545-block 2
+branch  0 taken 76 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       76:  549:    if (length > state.counters.metadata_bytes)
+       76:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 76
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       76:  553:    (void)::munmap(base, length);
+       76:  553-block 5
+call    0 returned 76
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       76:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, micro::memory::detail::secret_slot_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, micro::memory::detail::secret_slot_t*, unsigned long) called 48 returned 100% blocks executed 83%
+       48:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       48:  545:    if (base == nullptr || length == 0)
+       48:  545-block 2
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       48:  549:    if (length > state.counters.metadata_bytes)
+       48:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 48
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       48:  553:    (void)::munmap(base, length);
+       48:  553-block 5
+call    0 returned 48
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       48:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, micro::memory::detail::large_bucket_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, micro::memory::detail::large_bucket_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, micro::memory::detail::large_seg_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, micro::memory::detail::large_seg_t*, unsigned long) called 38 returned 100% blocks executed 83%
+       38:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       38:  545:    if (base == nullptr || length == 0)
+       38:  545-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       38:  549:    if (length > state.counters.metadata_bytes)
+       38:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       38:  553:    (void)::munmap(base, length);
+       38:  553-block 5
+call    0 returned 38
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       38:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, micro::memory::detail::slab_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, micro::memory::detail::slab_t*, unsigned long) called 53 returned 100% blocks executed 83%
+       53:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       53:  545:    if (base == nullptr || length == 0)
+       53:  545-block 2
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       53:  549:    if (length > state.counters.metadata_bytes)
+       53:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 53
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       53:  553:    (void)::munmap(base, length);
+       53:  553-block 5
+call    0 returned 53
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       53:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, micro::memory::detail::chunk_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, micro::memory::detail::chunk_t*, unsigned long) called 51 returned 100% blocks executed 83%
+       51:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       51:  545:    if (base == nullptr || length == 0)
+       51:  545-block 2
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       51:  549:    if (length > state.counters.metadata_bytes)
+       51:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 51
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       51:  553:    (void)::munmap(base, length);
+       51:  553-block 5
+call    0 returned 51
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       51:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::owner_rec_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::owner_rec_t*, unsigned long) called 46 returned 100% blocks executed 83%
+       46:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       46:  545:    if (base == nullptr || length == 0)
+       46:  545-block 2
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       46:  549:    if (length > state.counters.metadata_bytes)
+       46:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 46
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       46:  553:    (void)::munmap(base, length);
+       46:  553-block 5
+call    0 returned 46
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       46:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::id_entry_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::id_entry_t*, unsigned long) called 45 returned 100% blocks executed 83%
+       45:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       45:  545:    if (base == nullptr || length == 0)
+       45:  545-block 2
+branch  0 taken 45 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       45:  549:    if (length > state.counters.metadata_bytes)
+       45:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 45
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       45:  553:    (void)::munmap(base, length);
+       45:  553-block 5
+call    0 returned 45
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       45:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<unsigned long>(micro::memory::detail::core_state_t&, unsigned long*, unsigned long):
+function void micro::memory::detail::unmap_bytes<unsigned long>(micro::memory::detail::core_state_t&, unsigned long*, unsigned long) called 242 returned 100% blocks executed 83%
+      242:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+      242:  545:    if (base == nullptr || length == 0)
+      242:  545-block 2
+branch  0 taken 242 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+      242:  549:    if (length > state.counters.metadata_bytes)
+      242:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 242
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+      242:  553:    (void)::munmap(base, length);
+      242:  553-block 5
+call    0 returned 242
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+      242:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+void micro::memory::detail::unmap_bytes<micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, micro::memory::detail::record_t*, unsigned long):
+function void micro::memory::detail::unmap_bytes<micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, micro::memory::detail::record_t*, unsigned long) called 54 returned 100% blocks executed 83%
+       54:  543:inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
+        -:  544:{
+       54:  545:    if (base == nullptr || length == 0)
+       54:  545-block 2
+branch  0 taken 54 (fallthrough)
+branch  1 taken 0
+        -:  546:    {
+        -:  547:        return;
+        -:  548:    }
+       54:  549:    if (length > state.counters.metadata_bytes)
+       54:  549-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 54
+        -:  550:    {
+    #####:  551:        std::abort();
+    %%%%%:  551-block 4
+call    0 never executed
+        -:  552:    }
+       54:  553:    (void)::munmap(base, length);
+       54:  553-block 5
+call    0 returned 54
+        -:  554:#ifdef MICRO_MEMORY_DEBUG
+        -:  555:    state.counters.debug_counters.munmap_calls.fetch_add(1);
+        -:  556:#endif
+       54:  557:    state.counters.metadata_bytes -= length;
+        -:  558:}
+------------------
+        -:  559:
+        -:  560:template <std::size_t InitialCapacity, class T>
+    10340:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+    10340:  565:    if (needed <= array.capacity)
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+      820:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+      820:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+      980:  571:    while (grown < needed)
+        -:  572:    {
+     160*:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+     160*:  577:        grown *= factor;
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+      820:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+      820:  584:    const std::size_t length = grown * elem_bytes;
+      820:  585:    T* fresh = map_typed<T>(state, length);
+      820:  586:    if (fresh == nullptr)
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+     820*:  590:    if (array.data != nullptr && array.capacity != 0)
+        -:  591:    {
+      82*:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+      82*:  593:        std::memcpy(fresh, array.data, copy_bytes);
+        -:  594:    }
+      820:  595:    if (array.data != nullptr)
+        -:  596:    {
+      82*:  597:        unmap_bytes(state, array.data, array.bytes);
+        -:  598:    }
+      820:  599:    array.data = fresh;
+      820:  600:    array.bytes = length;
+      820:  601:    array.capacity = grown;
+      820:  602:    return true;
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::canary_entry_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::canary_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::canary_entry_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::alloc_entry_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::alloc_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::alloc_entry_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::id_entry_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::secret_range_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::secret_range_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::secret_range_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::record_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<32ul, micro::memory::detail::record_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::record_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::large_bucket_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::pool_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::pool_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::pool_t>&, unsigned long) called 38 returned 100% blocks executed 76%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       76:  571:    while (grown < needed)
+       38:  571-block 5
+       76:  571-block 8
+branch  0 taken 38
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+       38:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       38:  573-block 6
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       38:  577:        grown *= factor;
+       38:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<2ul, micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::handler_rec_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<2ul, micro::memory::detail::handler_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::handler_rec_t>&, unsigned long) called 77 returned 100% blocks executed 65%
+       77:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       77:  565:    if (needed <= array.capacity)
+       77:  565-block 2
+branch  0 taken 76 (fallthrough)
+branch  1 taken 1
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       76:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       76:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 76
+       76:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       76:  571:    while (grown < needed)
+       76:  571-block 5
+       76:  571-block 8
+branch  0 taken 0
+branch  1 taken 76 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       76:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       76:  580-block 9
+branch  0 taken 76 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       76:  584:    const std::size_t length = grown * elem_bytes;
+       76:  585:    T* fresh = map_typed<T>(state, length);
+       76:  585-block 10
+call    0 returned 76
+       76:  586:    if (fresh == nullptr)
+branch  0 taken 76 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      76*:  590:    if (array.data != nullptr && array.capacity != 0)
+       76:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 76
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       76:  595:    if (array.data != nullptr)
+       76:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 76
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       76:  599:    array.data = fresh;
+       76:  600:    array.bytes = length;
+       76:  601:    array.capacity = grown;
+       76:  602:    return true;
+       76:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::secret_slot_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::secret_slot_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::secret_slot_t>&, unsigned long) called 48 returned 100% blocks executed 100%
+       48:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       48:  565:    if (needed <= array.capacity)
+       48:  565-block 2
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       48:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       48:  569-block 3
+branch  0 taken 10 (fallthrough)
+branch  1 taken 38
+       48:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       58:  571:    while (grown < needed)
+       48:  571-block 5
+       58:  571-block 8
+branch  0 taken 10
+branch  1 taken 48 (fallthrough)
+        -:  572:    {
+       10:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       10:  573-block 6
+branch  0 taken 10 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       10:  577:        grown *= factor;
+       10:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       48:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       48:  580-block 9
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       48:  584:    const std::size_t length = grown * elem_bytes;
+       48:  585:    T* fresh = map_typed<T>(state, length);
+       48:  585-block 10
+call    0 returned 48
+       48:  586:    if (fresh == nullptr)
+branch  0 taken 48 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+       48:  590:    if (array.data != nullptr && array.capacity != 0)
+       48:  590-block 12
+branch  0 taken 10 (fallthrough)
+branch  1 taken 38
+       10:  590-block 13
+branch  2 taken 10 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+       10:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+       10:  593:        std::memcpy(fresh, array.data, copy_bytes);
+       10:  593-block 14
+        -:  594:    }
+       48:  595:    if (array.data != nullptr)
+       48:  595-block 15
+branch  0 taken 10 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+       10:  597:        unmap_bytes(state, array.data, array.bytes);
+       10:  597-block 16
+call    0 returned 10
+        -:  598:    }
+       48:  599:    array.data = fresh;
+       48:  600:    array.bytes = length;
+       48:  601:    array.capacity = grown;
+       48:  602:    return true;
+       48:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<32ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long):
+function bool micro::memory::detail::array_reserve<32ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long) called 16 returned 100% blocks executed 76%
+       16:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       16:  565:    if (needed <= array.capacity)
+       16:  565-block 2
+branch  0 taken 16 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       16:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       16:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 16
+       16:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       56:  571:    while (grown < needed)
+       16:  571-block 5
+       56:  571-block 8
+branch  0 taken 40
+branch  1 taken 16 (fallthrough)
+        -:  572:    {
+       40:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       40:  573-block 6
+branch  0 taken 40 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       40:  577:        grown *= factor;
+       40:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       16:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       16:  580-block 9
+branch  0 taken 16 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       16:  584:    const std::size_t length = grown * elem_bytes;
+       16:  585:    T* fresh = map_typed<T>(state, length);
+       16:  585-block 10
+call    0 returned 16
+       16:  586:    if (fresh == nullptr)
+branch  0 taken 16 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      16*:  590:    if (array.data != nullptr && array.capacity != 0)
+       16:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 16
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       16:  595:    if (array.data != nullptr)
+       16:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 16
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       16:  599:    array.data = fresh;
+       16:  600:    array.bytes = length;
+       16:  601:    array.capacity = grown;
+       16:  602:    return true;
+       16:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_seg_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::large_seg_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_seg_t>&, unsigned long) called 38 returned 100% blocks executed 65%
+       38:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       38:  565:    if (needed <= array.capacity)
+       38:  565-block 2
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       38:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       38:  569-block 3
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+       38:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       38:  571:    while (grown < needed)
+       38:  571-block 5
+       38:  571-block 8
+branch  0 taken 0
+branch  1 taken 38 (fallthrough)
+        -:  572:    {
+    #####:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+    %%%%%:  573-block 6
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+    #####:  577:        grown *= factor;
+    %%%%%:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       38:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       38:  580-block 9
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       38:  584:    const std::size_t length = grown * elem_bytes;
+       38:  585:    T* fresh = map_typed<T>(state, length);
+       38:  585-block 10
+call    0 returned 38
+       38:  586:    if (fresh == nullptr)
+branch  0 taken 38 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      38*:  590:    if (array.data != nullptr && array.capacity != 0)
+       38:  590-block 12
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+    %%%%%:  590-block 13
+branch  2 never executed (fallthrough)
+branch  3 never executed
+        -:  591:    {
+    #####:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+    #####:  593:        std::memcpy(fresh, array.data, copy_bytes);
+    %%%%%:  593-block 14
+        -:  594:    }
+       38:  595:    if (array.data != nullptr)
+       38:  595-block 15
+branch  0 taken 0 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+    #####:  597:        unmap_bytes(state, array.data, array.bytes);
+    %%%%%:  597-block 16
+call    0 never executed
+        -:  598:    }
+       38:  599:    array.data = fresh;
+       38:  600:    array.bytes = length;
+       38:  601:    array.capacity = grown;
+       38:  602:    return true;
+       38:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<16ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long):
+function bool micro::memory::detail::array_reserve<16ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long) called 167 returned 100% blocks executed 100%
+      167:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+      167:  565:    if (needed <= array.capacity)
+      167:  565-block 2
+branch  0 taken 91 (fallthrough)
+branch  1 taken 76
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       91:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       91:  569-block 3
+branch  0 taken 15 (fallthrough)
+branch  1 taken 76
+       91:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+      106:  571:    while (grown < needed)
+       91:  571-block 5
+      106:  571-block 8
+branch  0 taken 15
+branch  1 taken 91 (fallthrough)
+        -:  572:    {
+       15:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       15:  573-block 6
+branch  0 taken 15 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       15:  577:        grown *= factor;
+       15:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       91:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       91:  580-block 9
+branch  0 taken 91 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       91:  584:    const std::size_t length = grown * elem_bytes;
+       91:  585:    T* fresh = map_typed<T>(state, length);
+       91:  585-block 10
+call    0 returned 91
+       91:  586:    if (fresh == nullptr)
+branch  0 taken 91 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+       91:  590:    if (array.data != nullptr && array.capacity != 0)
+       91:  590-block 12
+branch  0 taken 15 (fallthrough)
+branch  1 taken 76
+       15:  590-block 13
+branch  2 taken 15 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+       15:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+       15:  593:        std::memcpy(fresh, array.data, copy_bytes);
+       15:  593-block 14
+        -:  594:    }
+       91:  595:    if (array.data != nullptr)
+       91:  595-block 15
+branch  0 taken 15 (fallthrough)
+branch  1 taken 76
+        -:  596:    {
+       15:  597:        unmap_bytes(state, array.data, array.bytes);
+       15:  597-block 16
+call    0 returned 15
+        -:  598:    }
+       91:  599:    array.data = fresh;
+       91:  600:    array.bytes = length;
+       91:  601:    array.capacity = grown;
+       91:  602:    return true;
+       91:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::slab_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<16ul, micro::memory::detail::slab_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::slab_t>&, unsigned long) called 53 returned 100% blocks executed 100%
+       53:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       53:  565:    if (needed <= array.capacity)
+       53:  565-block 2
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       53:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       53:  569-block 3
+branch  0 taken 15 (fallthrough)
+branch  1 taken 38
+       53:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       68:  571:    while (grown < needed)
+       53:  571-block 5
+       68:  571-block 8
+branch  0 taken 15
+branch  1 taken 53 (fallthrough)
+        -:  572:    {
+       15:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       15:  573-block 6
+branch  0 taken 15 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       15:  577:        grown *= factor;
+       15:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       53:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       53:  580-block 9
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       53:  584:    const std::size_t length = grown * elem_bytes;
+       53:  585:    T* fresh = map_typed<T>(state, length);
+       53:  585-block 10
+call    0 returned 53
+       53:  586:    if (fresh == nullptr)
+branch  0 taken 53 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+       53:  590:    if (array.data != nullptr && array.capacity != 0)
+       53:  590-block 12
+branch  0 taken 15 (fallthrough)
+branch  1 taken 38
+       15:  590-block 13
+branch  2 taken 15 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+       15:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+       15:  593:        std::memcpy(fresh, array.data, copy_bytes);
+       15:  593-block 14
+        -:  594:    }
+       53:  595:    if (array.data != nullptr)
+       53:  595-block 15
+branch  0 taken 15 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+       15:  597:        unmap_bytes(state, array.data, array.bytes);
+       15:  597-block 16
+call    0 returned 15
+        -:  598:    }
+       53:  599:    array.data = fresh;
+       53:  600:    array.bytes = length;
+       53:  601:    array.capacity = grown;
+       53:  602:    return true;
+       53:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::chunk_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::chunk_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::chunk_t>&, unsigned long) called 51 returned 100% blocks executed 100%
+       51:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       51:  565:    if (needed <= array.capacity)
+       51:  565-block 2
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       51:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       51:  569-block 3
+branch  0 taken 13 (fallthrough)
+branch  1 taken 38
+       51:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       64:  571:    while (grown < needed)
+       51:  571-block 5
+       64:  571-block 8
+branch  0 taken 13
+branch  1 taken 51 (fallthrough)
+        -:  572:    {
+       13:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       13:  573-block 6
+branch  0 taken 13 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       13:  577:        grown *= factor;
+       13:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       51:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       51:  580-block 9
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       51:  584:    const std::size_t length = grown * elem_bytes;
+       51:  585:    T* fresh = map_typed<T>(state, length);
+       51:  585-block 10
+call    0 returned 51
+       51:  586:    if (fresh == nullptr)
+branch  0 taken 51 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+       51:  590:    if (array.data != nullptr && array.capacity != 0)
+       51:  590-block 12
+branch  0 taken 13 (fallthrough)
+branch  1 taken 38
+       13:  590-block 13
+branch  2 taken 13 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+       13:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+       13:  593:        std::memcpy(fresh, array.data, copy_bytes);
+       13:  593-block 14
+        -:  594:    }
+       51:  595:    if (array.data != nullptr)
+       51:  595-block 15
+branch  0 taken 13 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+       13:  597:        unmap_bytes(state, array.data, array.bytes);
+       13:  597-block 16
+call    0 returned 13
+        -:  598:    }
+       51:  599:    array.data = fresh;
+       51:  600:    array.bytes = length;
+       51:  601:    array.capacity = grown;
+       51:  602:    return true;
+       51:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, unsigned long>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<unsigned long>&, unsigned long) called 9578 returned 100% blocks executed 100%
+     9578:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+     9578:  565:    if (needed <= array.capacity)
+     9578:  565-block 2
+branch  0 taken 135 (fallthrough)
+branch  1 taken 9443
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+      135:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+      135:  569-block 3
+branch  0 taken 21 (fallthrough)
+branch  1 taken 114
+      135:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+      156:  571:    while (grown < needed)
+      135:  571-block 5
+      156:  571-block 8
+branch  0 taken 21
+branch  1 taken 135 (fallthrough)
+        -:  572:    {
+       21:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+       21:  573-block 6
+branch  0 taken 21 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+       21:  577:        grown *= factor;
+       21:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+      135:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+      135:  580-block 9
+branch  0 taken 135 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+      135:  584:    const std::size_t length = grown * elem_bytes;
+      135:  585:    T* fresh = map_typed<T>(state, length);
+      135:  585-block 10
+call    0 returned 135
+      135:  586:    if (fresh == nullptr)
+branch  0 taken 135 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+      135:  590:    if (array.data != nullptr && array.capacity != 0)
+      135:  590-block 12
+branch  0 taken 21 (fallthrough)
+branch  1 taken 114
+       21:  590-block 13
+branch  2 taken 21 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+       21:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+       21:  593:        std::memcpy(fresh, array.data, copy_bytes);
+       21:  593-block 14
+        -:  594:    }
+      135:  595:    if (array.data != nullptr)
+      135:  595-block 15
+branch  0 taken 21 (fallthrough)
+branch  1 taken 114
+        -:  596:    {
+       21:  597:        unmap_bytes(state, array.data, array.bytes);
+       21:  597-block 16
+call    0 returned 21
+        -:  598:    }
+      135:  599:    array.data = fresh;
+      135:  600:    array.bytes = length;
+      135:  601:    array.capacity = grown;
+      135:  602:    return true;
+      135:  602-block 17
+        -:  603:}
+------------------
+bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::owner_rec_t>&, unsigned long):
+function bool micro::memory::detail::array_reserve<8ul, micro::memory::detail::owner_rec_t>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::owner_rec_t>&, unsigned long) called 46 returned 100% blocks executed 100%
+       46:  561:inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size_t needed) noexcept
+        -:  562:    -> bool
+        -:  563:{
+        -:  564:    static_assert(std::is_trivially_copyable_v<T>);
+       46:  565:    if (needed <= array.capacity)
+       46:  565-block 2
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  566:    {
+        -:  567:        return true;
+        -:  568:    }
+       46:  569:    std::size_t grown = array.capacity == 0 ? InitialCapacity : array.capacity;
+       46:  569-block 3
+branch  0 taken 8 (fallthrough)
+branch  1 taken 38
+       46:  570:    const std::size_t factor = state.config.growth_factor > 1 ? state.config.growth_factor : 2;
+       54:  571:    while (grown < needed)
+       46:  571-block 5
+       54:  571-block 8
+branch  0 taken 8
+branch  1 taken 46 (fallthrough)
+        -:  572:    {
+        8:  573:        if (grown > (std::numeric_limits<std::size_t>::max() / factor))
+        8:  573-block 6
+branch  0 taken 8 (fallthrough)
+branch  1 taken 0
+        -:  574:        {
+        -:  575:            return false;
+        -:  576:        }
+        8:  577:        grown *= factor;
+        8:  577-block 7
+        -:  578:    }
+        -:  579:    const std::size_t elem_bytes = sizeof(T);
+       46:  580:    if (grown > std::numeric_limits<std::size_t>::max() / elem_bytes)
+       46:  580-block 9
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  581:    {
+        -:  582:        return false;
+        -:  583:    }
+       46:  584:    const std::size_t length = grown * elem_bytes;
+       46:  585:    T* fresh = map_typed<T>(state, length);
+       46:  585-block 10
+call    0 returned 46
+       46:  586:    if (fresh == nullptr)
+branch  0 taken 46 (fallthrough)
+branch  1 taken 0
+        -:  587:    {
+        -:  588:        return false;
+        -:  589:    }
+       46:  590:    if (array.data != nullptr && array.capacity != 0)
+       46:  590-block 12
+branch  0 taken 8 (fallthrough)
+branch  1 taken 38
+        8:  590-block 13
+branch  2 taken 8 (fallthrough)
+branch  3 taken 0
+        -:  591:    {
+        8:  592:        const std::size_t copy_bytes = std::min(array.capacity, grown) * elem_bytes;
+        8:  593:        std::memcpy(fresh, array.data, copy_bytes);
+        8:  593-block 14
+        -:  594:    }
+       46:  595:    if (array.data != nullptr)
+       46:  595-block 15
+branch  0 taken 8 (fallthrough)
+branch  1 taken 38
+        -:  596:    {
+        8:  597:        unmap_bytes(state, array.data, array.bytes);
+        8:  597-block 16
+call    0 returned 8
+        -:  598:    }
+       46:  599:    array.data = fresh;
+       46:  600:    array.bytes = length;
+       46:  601:    array.capacity = grown;
+       46:  602:    return true;
+       46:  602-block 17
+        -:  603:}
+------------------
+        -:  604:
+        -:  605:template <class T, class Inserter>
+       7*:  606:inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t new_capacity,
+        -:  607:                      Inserter insert_entry) noexcept -> bool
+        -:  608:{
+       7*:  609:    if (new_capacity > std::numeric_limits<std::size_t>::max() / sizeof(T))
+        -:  610:    {
+        -:  611:        return false;
+        -:  612:    }
+       7*:  613:    const std::size_t length = new_capacity * sizeof(T);
+       7*:  614:    T* fresh = map_typed<T>(state, length);
+       7*:  615:    if (fresh == nullptr)
+        -:  616:    {
+        -:  617:        return false;
+        -:  618:    }
+       7*:  619:    mmap_array_t<T> fresh_table{fresh, length, new_capacity, 0};
+    4071*:  620:    for (auto& slot : std::span<T>(fresh_table.data, new_capacity))
+        -:  621:    {
+    4064*:  622:        slot = T{};
+        -:  623:    }
+    2039*:  624:    for (std::size_t idx = 0; idx < table.capacity; ++idx)
+        -:  625:    {
+        -:  626:        const T& entry = checked_at(table, idx);
+    2032*:  627:        if (entry.active)
+        -:  628:        {
+    1419*:  629:            insert_entry(fresh_table, entry);
+        -:  630:        }
+        -:  631:    }
+       7*:  632:    if (table.data != nullptr)
+        -:  633:    {
+       7*:  634:        unmap_bytes(state, table.data, table.bytes);
+        -:  635:    }
+       7*:  636:    table = fresh_table;
+       7*:  637:    return true;
+        -:  638:}
+------------------
+bool micro::memory::detail::grow_hash<micro::memory::detail::large_bucket_t, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, micro::memory::detail::large_bucket_t const&) noexcept>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, unsigned long, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, micro::memory::detail::large_bucket_t const&) noexcept):
+function bool micro::memory::detail::grow_hash<micro::memory::detail::large_bucket_t, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, micro::memory::detail::large_bucket_t const&) noexcept>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, unsigned long, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::large_bucket_t>&, micro::memory::detail::large_bucket_t const&) noexcept) called 0 returned 0% blocks executed 0%
+    #####:  606:inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t new_capacity,
+        -:  607:                      Inserter insert_entry) noexcept -> bool
+        -:  608:{
+    #####:  609:    if (new_capacity > std::numeric_limits<std::size_t>::max() / sizeof(T))
+    %%%%%:  609-block 2
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  610:    {
+        -:  611:        return false;
+        -:  612:    }
+    #####:  613:    const std::size_t length = new_capacity * sizeof(T);
+    #####:  614:    T* fresh = map_typed<T>(state, length);
+    %%%%%:  614-block 3
+call    0 never executed
+    #####:  615:    if (fresh == nullptr)
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  616:    {
+        -:  617:        return false;
+        -:  618:    }
+    #####:  619:    mmap_array_t<T> fresh_table{fresh, length, new_capacity, 0};
+    %%%%%:  619-block 5
+    #####:  620:    for (auto& slot : std::span<T>(fresh_table.data, new_capacity))
+    %%%%%:  620-block 5
+    %%%%%:  620-block 7
+branch  0 never executed
+branch  1 never executed (fallthrough)
+        -:  621:    {
+    #####:  622:        slot = T{};
+    %%%%%:  622-block 6
+        -:  623:    }
+    #####:  624:    for (std::size_t idx = 0; idx < table.capacity; ++idx)
+    %%%%%:  624-block 8
+    %%%%%:  624-block 11
+    %%%%%:  624-block 12
+branch  0 never executed
+branch  1 never executed (fallthrough)
+        -:  625:    {
+        -:  626:        const T& entry = checked_at(table, idx);
+    #####:  627:        if (entry.active)
+    %%%%%:  627-block 9
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  628:        {
+    #####:  629:            insert_entry(fresh_table, entry);
+    %%%%%:  629-block 10
+call    0 never executed
+        -:  630:        }
+        -:  631:    }
+    #####:  632:    if (table.data != nullptr)
+    %%%%%:  632-block 13
+branch  0 never executed (fallthrough)
+branch  1 never executed
+        -:  633:    {
+    #####:  634:        unmap_bytes(state, table.data, table.bytes);
+    %%%%%:  634-block 14
+call    0 never executed
+        -:  635:    }
+    #####:  636:    table = fresh_table;
+    #####:  637:    return true;
+    %%%%%:  637-block 15
+        -:  638:}
+------------------
+bool micro::memory::detail::grow_hash<micro::memory::detail::id_entry_t, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, micro::memory::detail::id_entry_t const&) noexcept>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, unsigned long, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, micro::memory::detail::id_entry_t const&) noexcept):
+function bool micro::memory::detail::grow_hash<micro::memory::detail::id_entry_t, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, micro::memory::detail::id_entry_t const&) noexcept>(micro::memory::detail::core_state_t&, micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, unsigned long, void (*)(micro::memory::detail::mmap_array_t<micro::memory::detail::id_entry_t>&, micro::memory::detail::id_entry_t const&) noexcept) called 7 returned 100% blocks executed 100%
+        7:  606:inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t new_capacity,
+        -:  607:                      Inserter insert_entry) noexcept -> bool
+        -:  608:{
+        7:  609:    if (new_capacity > std::numeric_limits<std::size_t>::max() / sizeof(T))
+        7:  609-block 2
+branch  0 taken 7 (fallthrough)
+branch  1 taken 0
+        -:  610:    {
+        -:  611:        return false;
+        -:  612:    }
+        7:  613:    const std::size_t length = new_capacity * sizeof(T);
+        7:  614:    T* fresh = map_typed<T>(state, length);
+        7:  614-block 3
+call    0 returned 7
+        7:  615:    if (fresh == nullptr)
+branch  0 taken 7 (fallthrough)
+branch  1 taken 0
+        -:  616:    {
+        -:  617:        return false;
+        -:  618:    }
+        7:  619:    mmap_array_t<T> fresh_table{fresh, length, new_capacity, 0};
+        7:  619-block 5
+     4071:  620:    for (auto& slot : std::span<T>(fresh_table.data, new_capacity))
+        7:  620-block 5
+     4071:  620-block 7
+branch  0 taken 4064
+branch  1 taken 7 (fallthrough)
+        -:  621:    {
+     4064:  622:        slot = T{};
+     4064:  622-block 6
+        -:  623:    }
+     2039:  624:    for (std::size_t idx = 0; idx < table.capacity; ++idx)
+        7:  624-block 8
+     2032:  624-block 11
+     2039:  624-block 12
+branch  0 taken 2032
+branch  1 taken 7 (fallthrough)
+        -:  625:    {
+        -:  626:        const T& entry = checked_at(table, idx);
+     2032:  627:        if (entry.active)
+     2032:  627-block 9
+branch  0 taken 1419 (fallthrough)
+branch  1 taken 613
+        -:  628:        {
+     1419:  629:            insert_entry(fresh_table, entry);
+     1419:  629-block 10
+call    0 returned 1419
+        -:  630:        }
+        -:  631:    }
+        7:  632:    if (table.data != nullptr)
+        7:  632-block 13
+branch  0 taken 7 (fallthrough)
+branch  1 taken 0
+        -:  633:    {
+        7:  634:        unmap_bytes(state, table.data, table.bytes);
+        7:  634-block 14
+call    0 returned 7
+        -:  635:    }
+        7:  636:    table = fresh_table;
+        7:  637:    return true;
+        7:  637-block 15
+        -:  638:}
+------------------
+        -:  639:
+function micro::memory::detail::secure_zero(micro::memory::detail::core_state_t&, std::byte*, unsigned long) called 6 returned 100% blocks executed 100%
+        6:  640:inline auto secure_zero(core_state_t& state, std::byte* ptr, std::size_t length) noexcept -> void
+        -:  641:{
+        6:  642:    if (ptr == nullptr || length == 0)
+        6:  642-block 2
+branch  0 taken 6 (fallthrough)
+branch  1 taken 0
+        -:  643:    {
+        -:  644:        return;
+        -:  645:    }
+        -:  646:#ifdef MICRO_MEMORY_DEBUG
+        -:  647:    state.counters.debug_counters.bzero_calls.fetch_add(1);
+        -:  648:#else
+        -:  649:    (void)state;
+        -:  650:#endif
+        -:  651:#ifdef __GLIBC__
+        6:  652:    ::explicit_bzero(ptr, length);
+        6:  652-block 3
+call    0 returned 6
+        -:  653:#else
+        -:  654:    auto* target = static_cast<volatile std::byte*>(ptr);
+        -:  655:    for (std::size_t idx = 0; idx < length; ++idx)
+        -:  656:    {
+        -:  657:        target[idx] = std::byte{0};
+        -:  658:    }
+        -:  659:    asm volatile("" : : "r"(ptr) : "memory");
+        -:  660:#endif
+        -:  661:}
+        -:  662:
+        -:  663:inline auto debug_poison(std::span<std::byte> region, std::size_t canary) noexcept -> void
+        -:  664:{
+        -:  665:#ifdef MICRO_MEMORY_DEBUG
+        -:  666:    const std::size_t width = sizeof(std::size_t);
+        -:  667:    const std::size_t count = region.size() < width ? region.size() : width;
+        -:  668:    if (count == 0)
+        -:  669:    {
+        -:  670:        return;
+        -:  671:    }
+        -:  672:    const auto fill = static_cast<std::byte>(canary & kCanaryMaskByte);
+        -:  673:    for (auto& byte : region.subspan(region.size() - count))
+        -:  674:    {
+        -:  675:        byte = fill;
+        -:  676:    }
+        -:  677:#else
+        -:  678:    (void)region;
+        -:  679:    (void)canary;
+        -:  680:#endif
+        -:  681:}
+        -:  682:
+        -:  683:auto core_thread_token() noexcept -> std::size_t;
+        -:  684:
+        -:  685:template <memory_policy Policy>
+        -:  686:auto core_init_checked(core_handle_t& handle, const memory_config_t& cfg,
+        -:  687:                       const core_handle_t* owner_id, std::string_view name, std::size_t budget,
+        -:  688:                       core_owner_kind_t kind, core_handle_t* parent) noexcept
+        -:  689:    -> std::expected<void, memory_error_t>;
+        -:  690:
+        -:  691:template <memory_policy Policy>
+        -:  692:auto core_init(core_handle_t& handle, const memory_config_t& cfg, const core_handle_t* owner_id,
+        -:  693:               std::string_view name, std::size_t budget, core_owner_kind_t kind,
+        -:  694:               core_handle_t* parent) noexcept -> bool;
+        -:  695:
+        -:  696:auto core_rebind(core_handle_t& handle, const core_handle_t* new_id) noexcept -> void;
+        -:  697:auto core_unregister(core_handle_t& handle) noexcept -> void;
+        -:  698:auto core_allocate(core_handle_t& handle, std::size_t bytes, std::size_t alignment,
+        -:  699:                   bool secret) noexcept -> std::expected<std::byte*, memory_error_t>;
+        -:  700:auto core_deallocate(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
+        -:  701:                     std::size_t alignment) noexcept -> std::expected<void, memory_error_t>;
+        -:  702:auto core_scope_reset(core_handle_t& handle) noexcept -> std::expected<void, memory_error_t>;
+        -:  703:auto core_stats(const core_handle_t& handle) noexcept -> memory_stats_t;
+        -:  704:auto core_close(core_handle_t& handle) noexcept -> void;
+        -:  705:auto core_shutdown(core_handle_t& handle) noexcept -> void;
+        -:  706:auto core_check_reconciliation(const core_handle_t& handle) noexcept -> bool;
+        -:  707:auto core_check_parent_epoch(const core_handle_t& handle) noexcept -> bool;
+        -:  708:#ifdef MICRO_MEMORY_DEBUG
+        -:  709:auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_counters_t;
+        -:  710:#endif
+        -:  711:
+        -:  712:auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void;
+        -:  713:auto core_register_secret_range(core_handle_t& handle, const std::byte* begin,
+        -:  714:                                const std::byte* end) noexcept -> void;
+        -:  715:auto core_unregister_secret_range(core_handle_t& handle, const std::byte* begin,
+        -:  716:                                  const std::byte* end) noexcept -> void;
+        -:  717:auto core_is_secret_address(const core_handle_t& handle, const std::byte* ptr) noexcept -> bool;
+        -:  718:
+        -:  719:} // namespace micro::memory::detail
+        -:  720:
+        -:  721:#endif // MICRO_MEMORY_DETAIL_CORE_HPP

@@ -29,15 +29,21 @@ template <> class region_guard_t<single_thread_t>
 {
   public:
     explicit region_guard_t(const detail::sync_members<single_thread_t>& sync) noexcept
+        : sync_(sync)
     {
-        (void)sync;
     }
 
     region_guard_t(const region_guard_t&) = delete;
     auto operator=(const region_guard_t&) -> region_guard_t& = delete;
     region_guard_t(region_guard_t&&) = delete;
     auto operator=(region_guard_t&&) -> region_guard_t& = delete;
-    ~region_guard_t() = default;
+    ~region_guard_t() noexcept
+    {
+        (void)sync_;
+    }
+
+  private:
+    const detail::sync_members<single_thread_t>& sync_;
 };
 
 template <> class region_guard_t<lock_free_t>
@@ -89,7 +95,7 @@ template <> class region_guard_t<thread_safe_t>
     ~region_guard_t() = default;
 
   private:
-    std::lock_guard<std::shared_mutex> lock_;
+    std::scoped_lock<std::shared_mutex> lock_;
 };
 
 } // namespace

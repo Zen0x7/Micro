@@ -453,7 +453,7 @@ class spin_guard_t
     }
 
   private:
-    [[nodiscard]] auto acquire(core_state_t& state, std::atomic_flag& flag) noexcept -> bool
+    [[nodiscard]] auto acquire(core_state_t& state, std::atomic_flag& flag) const noexcept -> bool
     {
         for (std::size_t attempt = 0; attempt < kLockFreeOwnershipBudget; ++attempt)
         {
@@ -481,7 +481,7 @@ class spin_guard_t
     return state.counters.bytes_mmap + state.counters.metadata_bytes;
 }
 
-[[nodiscard]] inline auto can_map(core_state_t& state, std::size_t length) noexcept -> bool
+[[nodiscard]] inline auto can_map(const core_state_t& state, std::size_t length) noexcept -> bool
 {
     const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
     return length != 0 && mapped < state.config.max_rss_bytes &&
@@ -693,7 +693,6 @@ auto core_init(core_handle_t& handle, const memory_config_t& cfg, const core_han
                std::string_view name, std::size_t budget, core_owner_kind_t kind,
                core_handle_t* parent) noexcept -> bool;
 
-auto core_rebind(core_handle_t& handle, const core_handle_t* new_id) noexcept -> void;
 auto core_unregister(core_handle_t& handle) noexcept -> void;
 auto core_allocate(core_handle_t& handle, std::size_t bytes, std::size_t alignment,
                    bool secret) noexcept -> std::expected<std::byte*, memory_error_t>;

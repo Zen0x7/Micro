@@ -26,7 +26,7 @@ template <class Policy = single_thread_t> class thread_memory_t : public detail:
     auto cleanup_resources() noexcept -> void;
     thread_memory_t(const thread_memory_t&) = delete;
     auto operator=(const thread_memory_t&) -> thread_memory_t& = delete;
-    thread_memory_t(thread_memory_t&& other) noexcept;
+    thread_memory_t(thread_memory_t&&) noexcept = default;
     auto operator=(thread_memory_t&&) -> thread_memory_t& = delete;
 
     [[nodiscard]] auto scope(budget_t budget = budget_t{0}) noexcept -> scoped_memory_t<Policy>;
@@ -50,8 +50,7 @@ template <class Policy = single_thread_t> class thread_memory_t : public detail:
 
     template <class RegionPolicy> explicit thread_memory_t(region_t<RegionPolicy>& region) noexcept;
 
-    alignas(std::max_align_t) detail::thread_memory_storage<Policy> storage_;
-    detail::scoped_lifecycle_guard_t<thread_memory_t> lifecycle_;
+    alignas(std::max_align_t) detail::handle_guard_t guard_;
 };
 
 } // namespace micro::memory

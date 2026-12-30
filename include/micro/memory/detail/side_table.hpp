@@ -53,7 +53,7 @@ auto next_epoch(core_handle_t& handle) noexcept -> std::size_t;
 auto register_allocation(core_handle_t& handle, const core_handle_t* owner_id, std::byte* ptr,
                          const allocation_registration_t& registration) noexcept -> void;
 auto unregister_allocation(core_handle_t& handle, const core_handle_t* owner_id,
-                           std::byte* ptr) noexcept -> void;
+                           const std::byte* ptr) noexcept -> void;
 auto query_allocation(const core_handle_t& handle, const core_handle_t* owner_id,
                       const std::byte* ptr) noexcept -> std::optional<allocation_info_t>;
 
@@ -73,7 +73,7 @@ auto is_secret_range(const core_handle_t& handle, const std::byte* ptr) noexcept
 
 auto register_handler_segment(core_handle_t& handle,
                               const handler_segment_registration_t& registration) noexcept -> void;
-auto unregister_handler_segment(core_handle_t& handle, std::byte* ptr) noexcept -> void;
+auto unregister_handler_segment(core_handle_t& handle, const std::byte* ptr) noexcept -> void;
 auto release_handler_segment(core_handle_t& handle, segment_t& seg) noexcept -> void;
 
 } // namespace side_table

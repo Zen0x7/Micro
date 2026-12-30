@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory_resource>
+#include <micro/memory/detail/storage.hpp>
 #include <type_traits>
+#include <utility>
 
 namespace micro::memory::detail
 {
@@ -46,8 +48,9 @@ class pmr_resource_base : public std::pmr::memory_resource
 
   private:
     // The virtual std::pmr::memory_resource boundary is fixed by the standard
-    // library; pmr_pointer_t aliases that inherited contract type.
-    using pmr_pointer_t = void*;
+    // library; derive the inherited pointer type from its public interface.
+    using pmr_pointer_t = decltype(std::declval<std::pmr::memory_resource&>().allocate(
+        std::size_t{0}, alignof(std::max_align_t)));
 
     auto do_allocate(std::size_t bytes, std::size_t alignment) -> pmr_pointer_t override
     {

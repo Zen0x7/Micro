@@ -209,7 +209,7 @@ jobs:
       - name: install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ lcov
+          sudo apt-get install -y --no-install-recommends g++ lcov gcovr
       - name: configure
         run: |
           cmake -S . -B build \
@@ -228,6 +228,14 @@ jobs:
           lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent,negative
           lcov --remove coverage.info '/usr/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent,unused
           genhtml coverage.info --output-directory coverage-html
+          gcovr --root . --object-directory build --sonarqube coverage.xml \
+            --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
+            --exclude '_deps/.*' --exclude 'tests/.*' --exclude 'benchmarks/.*'
+      - name: upload Sonar coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-sonar
+          path: coverage.xml
       - name: upload to codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
@@ -237,11 +245,16 @@ jobs:
 
   sonar:
     name: sonarcloud
+    needs: [coverage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: download Sonar coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-sonar
       - name: sonar scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
@@ -250,3 +263,4 @@ jobs:
           args: >
             -Dsonar.projectKey=Zen0x7_Micro
             -Dsonar.organization=zen0x7
+            -Dsonar.coverageReportPaths=coverage.xml
