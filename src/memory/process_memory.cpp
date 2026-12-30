@@ -3,7 +3,6 @@
 #include "detail/core.hpp"
 
 #include <atomic>
-#include <bit>
 #include <cstdlib>
 #include <memory>
 #include <micro/memory/process_memory.hpp>
@@ -131,8 +130,10 @@ auto process_memory_t<Policy>::make_region_block() noexcept -> region_block_t*
         return nullptr;
     }
     auto* bytes = static_cast<std::byte*>(base);
-    auto* slot = std::span<std::byte>(bytes, kMapBytes).subspan(kHeaderOffset).data();
-    auto* block = std::construct_at(std::bit_cast<region_block_t*>(slot));
+    // Slots occupy [0, kHeaderOffset); the block header follows them.
+    auto* header_slot = std::span<std::byte>(bytes, kMapBytes).subspan(kHeaderOffset).data();
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    auto* block = ::new (header_slot) region_block_t{};
     block->map_base = bytes;
     block->slots = static_cast<region_t<Policy>*>(base);
     block->capacity = kRegionBlockSlots;
@@ -144,13 +145,7 @@ template <class Policy>
 auto process_memory_t<Policy>::region_at(region_block_t& block, std::size_t index) noexcept
     -> region_t<Policy>&
 {
-    constexpr std::size_t kSlotAlign = alignof(std::max_align_t);
-    const std::size_t stride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
-    auto* slot =
-        std::span<std::byte>(std::bit_cast<std::byte*>(block.slots), block.capacity * stride)
-            .subspan(index * stride, sizeof(region_t<Policy>))
-            .data();
-    return *std::launder(std::bit_cast<region_t<Policy>*>(slot));
+    return *std::launder(std::addressof(std::span(block.slots, block.capacity)[index]));
 }
 
 template <class Policy> auto process_memory_t<Policy>::destroy_regions() noexcept -> void
@@ -191,10 +186,9 @@ auto process_memory_t<Policy>::region(std::string_view name, budget_t budget) ->
     }
     constexpr std::size_t kSlotAlign = alignof(std::max_align_t);
     const std::size_t stride = detail::align_up(sizeof(region_t<Policy>), kSlotAlign);
-    auto* slot =
-        std::span<std::byte>(std::bit_cast<std::byte*>(block->slots), block->capacity * stride)
-            .subspan(block->used * stride, sizeof(region_t<Policy>))
-            .data();
+    auto* slot = std::span<std::byte>(block->map_base, block->map_bytes)
+                     .subspan(block->used * stride, sizeof(region_t<Policy>))
+                     .data();
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     auto* created = ::new (slot) region_t<Policy>(*this, name, budget);
     block->used += 1;

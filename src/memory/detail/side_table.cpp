@@ -25,6 +25,16 @@ inline constexpr std::size_t kInitialAllocCapacity = 128;
 inline constexpr std::size_t kInitialRangeCapacity = 16;
 inline constexpr std::size_t kTwo = 2;
 
+struct canary_byte_predicate_t
+{
+    std::byte expected;
+
+    [[nodiscard]] auto operator()(std::byte value) const noexcept -> bool
+    {
+        return value == expected;
+    }
+};
+
 // Side-table registrations must never silently drop on mmap failure. Diagnostics
 // use write(2) with static literals: zero heap, zero stdio buffering.
 [[noreturn]] auto side_table_fatal(std::string_view reason) noexcept -> void
@@ -56,8 +66,8 @@ class side_guard_t
     {
         if (state.root.sync_kind == sync_kind_t::lock_free)
         {
-            auto& sync = *std::bit_cast<sync_members<lock_free_t>*>(state.root.sync_storage);
-            return std::optional<spin_guard_t>(std::in_place, state, sync.side_spin);
+            return std::optional<spin_guard_t>(std::in_place, state,
+                                               state.root.lock_free_sync->side_spin);
         }
         return std::nullopt;
     }
@@ -69,11 +79,11 @@ class side_guard_t
         {
             return std::nullopt;
         }
-        auto& sync = *std::bit_cast<sync_members<thread_safe_t>*>(state.root.sync_storage);
 #ifdef MICRO_MEMORY_DEBUG
         state.counters.debug_counters.lock_acquisitions.fetch_add(1);
 #endif
-        return std::optional<std::unique_lock<std::mutex>>(std::in_place, sync.side_mutex);
+        return std::optional<std::unique_lock<std::mutex>>(std::in_place,
+                                                           state.root.thread_safe_sync->side_mutex);
     }
 
     std::optional<spin_guard_t> spin_;
@@ -474,11 +484,11 @@ auto query_allocation(const core_handle_t& handle, const core_handle_t* owner_id
 #endif
 }
 
-auto register_canary(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
-                     std::size_t canary) noexcept -> void
+auto register_canary(core_handle_t& handle, const canary_registration_t& registration) noexcept
+    -> void
 {
 #ifdef MICRO_MEMORY_DEBUG
-    if (ptr == nullptr)
+    if (registration.ptr == nullptr)
     {
         return;
     }
@@ -489,8 +499,11 @@ auto register_canary(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
     {
         side_table_fatal("canary registration");
     }
-    const canary_entry_t entry{.ptr = ptr, .bytes = bytes, .canary = canary, .active = true};
-    const std::size_t slot = find_canary_slot(state.arrays.debug_canaries, ptr);
+    const canary_entry_t entry{.ptr = registration.ptr,
+                               .bytes = registration.bytes,
+                               .canary = registration.canary,
+                               .active = true};
+    const std::size_t slot = find_canary_slot(state.arrays.debug_canaries, registration.ptr);
     if (slot == kNoIndex)
     {
         if (insert_canary_entry(state.arrays.debug_canaries, entry))
@@ -506,9 +519,7 @@ auto register_canary(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
     checked_at(state.arrays.debug_canaries, slot) = entry;
 #else
     (void)handle;
-    (void)ptr;
-    (void)bytes;
-    (void)canary;
+    (void)registration;
 #endif
 }
 
@@ -541,7 +552,7 @@ auto check_canary(const core_handle_t& handle, const std::byte* ptr, std::size_t
     const auto expected = static_cast<std::byte>(entry.canary & kCanaryMaskByte);
     const auto bytes = std::span<const std::byte>(ptr, entry.bytes);
     return std::ranges::all_of(bytes.subspan(entry.bytes - width),
-                               [expected](std::byte value) { return value == expected; });
+                               canary_byte_predicate_t{.expected = expected});
 #else
     (void)handle;
     (void)ptr;

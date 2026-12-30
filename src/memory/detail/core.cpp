@@ -98,7 +98,7 @@ class root_lock_t
         {
             return std::nullopt;
         }
-        auto& sync = *std::bit_cast<sync_members<thread_safe_t>*>(state.root.sync_storage);
+        auto& sync = *state.root.thread_safe_sync;
 #ifdef MICRO_MEMORY_DEBUG
         state.counters.debug_counters.lock_acquisitions.fetch_add(1);
 #endif
@@ -671,9 +671,7 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
         const std::size_t grown = state.arrays.large_buckets.capacity == 0
                                       ? kInitialBuckets
                                       : state.arrays.large_buckets.capacity * kTwo;
-        auto insert_fn = [](mmap_array_t<large_bucket_t>& table, const large_bucket_t& entry)
-        { insert_bucket_entry(table, entry); };
-        if (!grow_hash(state, state.arrays.large_buckets, grown, insert_fn))
+        if (!grow_hash(state, state.arrays.large_buckets, grown, insert_bucket_entry))
         {
             return kNoIndex;
         }
@@ -694,11 +692,11 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
     return owner.active && owner.epoch == entry.owner_epoch;
 }
 
-[[nodiscard]] auto find_record(const core_state_t& state, std::uintptr_t addr) noexcept
+[[nodiscard]] auto find_record(const core_state_t& state, const std::byte* ptr) noexcept
     -> std::size_t
 {
     const std::size_t mask = state.arrays.records.capacity - 1;
-    std::size_t slot = hash_word(addr) & mask;
+    std::size_t slot = hash_word(ptr_addr(ptr)) & mask;
     for (std::size_t step = 0; step < state.arrays.records.capacity; ++step)
     {
         const auto& entry = checked_at(state.arrays.records, slot);
@@ -706,7 +704,7 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
         {
             return kNoIndex;
         }
-        if (is_live_record(state, entry) && entry.ptr == addr)
+        if (is_live_record(state, entry) && entry.ptr == ptr)
         {
             return slot;
         }
@@ -719,7 +717,7 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
                                       const record_t& entry) noexcept -> std::size_t
 {
     const std::size_t mask = table.capacity - 1;
-    std::size_t slot = hash_word(entry.ptr) & mask;
+    std::size_t slot = hash_word(ptr_addr(entry.ptr)) & mask;
     for (std::size_t step = 0; step < table.capacity; ++step)
     {
         if (auto& candidate = checked_at(table, slot);
@@ -743,18 +741,24 @@ auto insert_bucket_entry(mmap_array_t<large_bucket_t>& table, const large_bucket
     return insert_record_into(state, state.arrays.records, entry);
 }
 
+[[nodiscard]] auto translate_record_slot(const mmap_array_t<std::size_t>& remap,
+                                         std::size_t old_slot) noexcept -> std::size_t
+{
+    return old_slot == kNoIndex ? kNoIndex : checked_at(remap, old_slot);
+}
+
 auto rehash_records(core_state_t& state) noexcept -> bool
 {
     const std::size_t grown =
         state.arrays.records.capacity == 0 ? kInitialRecords : state.arrays.records.capacity * kTwo;
     const std::size_t length = grown * sizeof(record_t);
-    std::byte* fresh = map_bytes(state, length);
+    auto* fresh = map_typed<record_t>(state, length);
     if (fresh == nullptr)
     {
         return false;
     }
     mmap_array_t<record_t> fresh_table{
-        .data = std::bit_cast<record_t*>(fresh), .bytes = length, .capacity = grown, .used = 0};
+        .data = fresh, .bytes = length, .capacity = grown, .used = 0};
     for (auto& slot : std::span<record_t>(fresh_table.data, grown))
     {
         slot = record_t{};
@@ -778,8 +782,6 @@ auto rehash_records(core_state_t& state) noexcept -> bool
             checked_at(remap, idx) = insert_record_into(state, fresh_table, entry);
         }
     }
-    auto translate = [&](std::size_t old_slot)
-    { return old_slot == kNoIndex ? kNoIndex : checked_at(remap, old_slot); };
     for (std::size_t idx = 0; idx < grown; ++idx)
     {
         auto& entry = checked_at(fresh_table, idx);
@@ -787,20 +789,21 @@ auto rehash_records(core_state_t& state) noexcept -> bool
         {
             continue;
         }
-        entry.next_owner = translate(entry.next_owner);
-        entry.prev_owner = translate(entry.prev_owner);
-        entry.next_secret = translate(entry.next_secret);
-        entry.prev_secret = translate(entry.prev_secret);
+        entry.next_owner = translate_record_slot(remap, entry.next_owner);
+        entry.prev_owner = translate_record_slot(remap, entry.prev_owner);
+        entry.next_secret = translate_record_slot(remap, entry.next_secret);
+        entry.prev_secret = translate_record_slot(remap, entry.prev_secret);
     }
     for (std::size_t idx = 0; idx < state.arrays.owners.capacity; ++idx)
     {
         auto& owner = checked_at(state.arrays.owners, idx);
         if (owner.active)
         {
-            owner.record_head = translate(owner.record_head);
+            owner.record_head = translate_record_slot(remap, owner.record_head);
             if (owner.handle != nullptr)
             {
-                owner.handle->bump.secret_head = translate(owner.handle->bump.secret_head);
+                owner.handle->bump.secret_head =
+                    translate_record_slot(remap, owner.handle->bump.secret_head);
             }
         }
     }
@@ -1177,7 +1180,7 @@ auto acquire_chunk(core_state_t& state, const chunk_acquire_request_t& request) 
         return kNoIndex;
     }
     state.counters.bytes_cached += length;
-    auto* bytes = static_cast<std::byte*>(base);
+    auto* bytes = base;
     checked_at(state.arrays.chunks, chunk_index) =
         chunk_t{.mapping = {.data = bytes,
                             .map_base = bytes,
@@ -1327,7 +1330,9 @@ auto slab_free(core_state_t& state, std::size_t slab_index, std::byte* ptr, std:
         debug_poison(std::span<std::byte>(ptr, charged), canary);
     }
 #ifdef MICRO_MEMORY_DEBUG
-    side_table::register_canary(*state.root.root_handle, ptr, charged, wipe ? 0 : canary);
+    side_table::register_canary(*state.root.root_handle,
+                                side_table::canary_registration_t{
+                                    .ptr = ptr, .bytes = charged, .canary = wipe ? 0 : canary});
 #endif
     const auto offset = static_cast<std::size_t>(ptr_addr(ptr) - ptr_addr(slab.data));
     if (wipe)
@@ -1505,8 +1510,11 @@ auto segment_free(core_state_t& state, std::size_t seg_index,
         debug_poison(std::span<std::byte>(seg.base, release.charged), release.canary);
     }
 #ifdef MICRO_MEMORY_DEBUG
-    side_table::register_canary(*state.root.root_handle, seg.base, release.charged,
-                                release.wipe ? 0 : release.canary);
+    side_table::register_canary(
+        *state.root.root_handle,
+        side_table::canary_registration_t{.ptr = seg.base,
+                                          .bytes = release.charged,
+                                          .canary = release.wipe ? 0 : release.canary});
 #endif
     const std::size_t bucket_index = find_bucket(state, seg.bytes, seg.secret);
     auto& bucket = checked_at(state.arrays.large_buckets, bucket_index);
@@ -1890,7 +1898,7 @@ struct alloc_result_t
         return false;
     }
     state.counters.bytes_cached += length;
-    auto* bytes_ptr = static_cast<std::byte*>(base);
+    auto* bytes_ptr = base;
     const std::size_t generic_pool = state.arrays.pools.used - 1;
     const std::size_t offset = align_up(ptr_addr(bytes_ptr), align) - ptr_addr(bytes_ptr);
     std::byte* aligned =
@@ -1978,7 +1986,7 @@ struct dedicated_request_t
     {
         return {};
     }
-    auto* base = static_cast<std::byte*>(map_pool_bytes(state, length));
+    auto* base = map_pool_bytes(state, length);
     if (base == nullptr)
     {
         push_index_grow<kInitialChunks>(state, state.arrays.free_chunks, chunk_index);
@@ -2062,8 +2070,10 @@ auto release_resource(core_state_t& state, const record_t& rec, std::byte* ptr, 
             debug_poison(std::span<std::byte>(ptr, rec.charged), rec.canary);
         }
 #ifdef MICRO_MEMORY_DEBUG
-        side_table::register_canary(*state.root.root_handle, ptr, rec.charged,
-                                    wipe ? 0 : rec.canary);
+        side_table::register_canary(
+            *state.root.root_handle,
+            side_table::canary_registration_t{
+                .ptr = ptr, .bytes = rec.charged, .canary = wipe ? 0 : rec.canary});
 #endif
         checked_at(state.arrays.chunks, rec.chunk_index).layout.in_use -= rec.charged;
         state.counters.bytes_in_use -= rec.charged;
@@ -2075,7 +2085,9 @@ auto release_resource(core_state_t& state, const record_t& rec, std::byte* ptr, 
     {
         debug_poison(std::span<std::byte>(ptr, rec.charged), rec.canary);
 #ifdef MICRO_MEMORY_DEBUG
-        side_table::register_canary(*state.root.root_handle, ptr, rec.charged, rec.canary);
+        side_table::register_canary(*state.root.root_handle,
+                                    side_table::canary_registration_t{
+                                        .ptr = ptr, .bytes = rec.charged, .canary = rec.canary});
 #endif
         auto& bump_chunk = checked_at(state.arrays.chunks, rec.chunk_index);
         bump_chunk.layout.in_use -= rec.charged;
@@ -2174,7 +2186,7 @@ auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t al
     }
     const std::size_t owner_epoch =
         checked_at(state.arrays.owners, handle.identity.owner_index).epoch;
-    record_t rec{.ptr = ptr_addr(result.ptr),
+    record_t rec{.ptr = result.ptr,
                  .owner_index = handle.identity.owner_index,
                  .owner_epoch = owner_epoch,
                  .requested = bytes,
@@ -2287,7 +2299,7 @@ auto core_deallocate_impl(core_handle_t& handle, std::byte* ptr,
     root_lock_t lock(*handle.root);
     core_state_t& state = *handle.root;
     flush_pending(handle);
-    const std::size_t rec_slot = find_record(state, ptr_addr(ptr));
+    const std::size_t rec_slot = find_record(state, ptr);
     if (rec_slot == kNoIndex)
     {
         return std::unexpected(classify_hot_pointer(state, handle, ptr));
@@ -2356,10 +2368,10 @@ auto core_scope_reset_impl(core_handle_t& handle) noexcept -> std::expected<void
         const record_t rec = checked_at(state.arrays.records, secret_slot);
         const std::size_t next = rec.next_secret;
         unlink_owner_record(state, secret_slot);
-        side_table::unregister_allocation(handle, handle.identity.id, addr_ptr(rec.ptr));
+        side_table::unregister_allocation(handle, handle.identity.id, rec.ptr);
         checked_at(state.arrays.records, secret_slot) = record_t{};
         checked_at(state.arrays.records, secret_slot).occupied = true;
-        release_resource(state, rec, addr_ptr(rec.ptr), true);
+        release_resource(state, rec, rec.ptr, true);
         if (rec.path == path_t::handler)
         {
             charge_owner_chain(handle, 0, false, true);
@@ -2827,36 +2839,37 @@ template <initial_capacities_t Caps>
            array_reserve<Caps.canaries>(state, state.arrays.debug_canaries, Caps.canaries);
 }
 
+template <class T>
+inline auto release_one_array(core_state_t& state, mmap_array_t<T>& array) noexcept -> void
+{
+    if (array.data != nullptr)
+    {
+        unmap_bytes(state, array.data, array.bytes);
+        array = mmap_array_t<T>{};
+    }
+}
+
 auto release_root_arrays(core_state_t& state) noexcept -> void
 {
-    auto release_array = [&]<class Array>(Array& array)
-    {
-        if (array.data != nullptr)
-        {
-            unmap_bytes(state, array.data, array.bytes);
-            using array_t = std::remove_reference_t<decltype(array)>;
-            array = array_t{};
-        }
-    };
-    release_array(state.arrays.classes);
-    release_array(state.arrays.pools);
-    release_array(state.arrays.chunks);
-    release_array(state.arrays.slabs);
-    release_array(state.arrays.segments);
-    release_array(state.arrays.large_buckets);
-    release_array(state.arrays.records);
-    release_array(state.arrays.handlers);
-    release_array(state.arrays.side_handlers);
-    release_array(state.arrays.ranges);
-    release_array(state.arrays.owners);
-    release_array(state.arrays.id_map);
-    release_array(state.arrays.debug_allocs);
-    release_array(state.arrays.debug_canaries);
-    release_array(state.arrays.secret_slots);
-    release_array(state.arrays.free_chunks);
-    release_array(state.arrays.free_slabs);
-    release_array(state.arrays.free_segments);
-    release_array(state.arrays.free_owners);
+    release_one_array(state, state.arrays.classes);
+    release_one_array(state, state.arrays.pools);
+    release_one_array(state, state.arrays.chunks);
+    release_one_array(state, state.arrays.slabs);
+    release_one_array(state, state.arrays.segments);
+    release_one_array(state, state.arrays.large_buckets);
+    release_one_array(state, state.arrays.records);
+    release_one_array(state, state.arrays.handlers);
+    release_one_array(state, state.arrays.side_handlers);
+    release_one_array(state, state.arrays.ranges);
+    release_one_array(state, state.arrays.owners);
+    release_one_array(state, state.arrays.id_map);
+    release_one_array(state, state.arrays.debug_allocs);
+    release_one_array(state, state.arrays.debug_canaries);
+    release_one_array(state, state.arrays.secret_slots);
+    release_one_array(state, state.arrays.free_chunks);
+    release_one_array(state, state.arrays.free_slabs);
+    release_one_array(state, state.arrays.free_segments);
+    release_one_array(state, state.arrays.free_owners);
     state.counters.bytes_mmap = 0;
     state.counters.bytes_in_use = 0;
     state.counters.bytes_cached = 0;
@@ -2892,9 +2905,9 @@ template <memory_policy Policy>
     {
         return std::unexpected(memory_error_t::exhausted);
     }
-    auto* sync_base =
+    auto* sync_raw =
         ::mmap(nullptr, sync_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (sync_base == MAP_FAILED)
+    if (sync_raw == MAP_FAILED)
     {
         (void)::munmap(base, root_bytes);
         return std::unexpected(memory_error_t::exhausted);
@@ -2905,11 +2918,20 @@ template <memory_policy Policy>
     // munmaps are counted at shutdown.
     state.counters.debug_counters.mmap_calls.store(kTwo);
 #endif
-    ::new (sync_base) sync_members<Policy>{};
+    ::new (sync_raw) sync_members<Policy>{};
+    auto* sync = static_cast<sync_members<Policy>*>(sync_raw);
+    if constexpr (std::same_as<Policy, lock_free_t>)
+    {
+        state.root.lock_free_sync = sync;
+    }
+    else if constexpr (std::same_as<Policy, thread_safe_t>)
+    {
+        state.root.thread_safe_sync = sync;
+    }
     state.config = cfg;
     state.root.page_size = page;
     state.root.root_mmap_bytes = root_bytes;
-    state.root.sync_storage = static_cast<std::byte*>(sync_base);
+    state.root.sync_storage = static_cast<std::byte*>(sync_raw);
     state.root.sync_bytes = sync_bytes;
     state.root.sync_kind = sync_kind_of<Policy>();
     state.counters.metadata_bytes = root_bytes + sync_bytes;

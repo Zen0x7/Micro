@@ -31,6 +31,13 @@ struct allocation_registration_t
     std::size_t canary;
 };
 
+struct canary_registration_t
+{
+    std::byte* ptr;
+    std::size_t bytes;
+    std::size_t canary;
+};
+
 struct handler_segment_registration_t
 {
     std::byte* ptr;
@@ -50,8 +57,8 @@ auto unregister_allocation(core_handle_t& handle, const core_handle_t* owner_id,
 auto query_allocation(const core_handle_t& handle, const core_handle_t* owner_id,
                       const std::byte* ptr) noexcept -> std::optional<allocation_info_t>;
 
-auto register_canary(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
-                     std::size_t canary) noexcept -> void;
+auto register_canary(core_handle_t& handle, const canary_registration_t& registration) noexcept
+    -> void;
 auto check_canary(const core_handle_t& handle, const std::byte* ptr, std::size_t canary) noexcept
     -> bool;
 

@@ -12,10 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <micro/memory/detail/storage.hpp>
 #include <micro/memory/types.hpp>
+#include <new>
 #include <span>
 #include <string_view>
 #include <strings.h>
@@ -75,12 +77,7 @@ template <class T> struct mmap_array_t
 
 template <class T> [[nodiscard]] inline auto ptr_addr(const T* ptr) noexcept -> std::uintptr_t
 {
-    return std::bit_cast<std::uintptr_t>(ptr);
-}
-
-[[nodiscard]] inline auto addr_ptr(std::uintptr_t addr) noexcept -> std::byte*
-{
-    return std::bit_cast<std::byte*>(addr);
+    return static_cast<std::uintptr_t>(std::hash<const T*>{}(ptr));
 }
 
 [[nodiscard]] inline auto byte_slice(std::byte* base, std::size_t length, std::size_t offset,
@@ -227,7 +224,7 @@ struct large_bucket_t
 
 struct record_t
 {
-    std::uintptr_t ptr = 0;
+    std::byte* ptr = nullptr;
     std::size_t owner_index = kNoIndex;
     std::size_t owner_epoch = 0;
     std::size_t requested = 0;
@@ -355,6 +352,8 @@ struct core_root_meta_t
 {
     core_handle_t* root_handle = nullptr;
     std::byte* sync_storage = nullptr;
+    sync_members<lock_free_t>* lock_free_sync = nullptr;
+    sync_members<thread_safe_t>* thread_safe_sync = nullptr;
     std::size_t sync_bytes = 0;
     sync_kind_t sync_kind = sync_kind_t::single_thread;
     std::size_t root_mmap_bytes = 0;
@@ -431,8 +430,7 @@ class spin_guard_t
 {
   public:
     explicit spin_guard_t(core_state_t& state) noexcept
-        : spin_guard_t(state,
-                       std::bit_cast<sync_members<lock_free_t>*>(state.root.sync_storage)->spin)
+        : spin_guard_t(state, state.root.lock_free_sync->spin)
     {
     }
 
@@ -467,8 +465,7 @@ class spin_guard_t
 #ifdef MICRO_MEMORY_DEBUG
                 state.counters.debug_counters.lock_acquisitions.fetch_add(1);
 #endif
-                std::bit_cast<sync_members<lock_free_t>*>(state.root.sync_storage)
-                    ->spin_owner.store(std::this_thread::get_id());
+                state.root.lock_free_sync->spin_owner.store(std::this_thread::get_id());
                 return true;
             }
         }
@@ -484,17 +481,23 @@ class spin_guard_t
     return state.counters.bytes_mmap + state.counters.metadata_bytes;
 }
 
-inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
+[[nodiscard]] inline auto can_map(core_state_t& state, std::size_t length) noexcept -> bool
 {
-    if (const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
-        length == 0 || mapped >= state.config.max_rss_bytes ||
-        length > state.config.max_rss_bytes - mapped)
+    const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
+    return length != 0 && mapped < state.config.max_rss_bytes &&
+           length <= state.config.max_rss_bytes - mapped;
+}
+
+template <class T>
+[[nodiscard]] inline auto map_typed(core_state_t& state, std::size_t length) noexcept -> T*
+{
+    if (!can_map(state, length))
     {
         return nullptr;
     }
-    auto* base = static_cast<std::byte*>(
+    auto* base = static_cast<T*>(
         ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (base == MAP_FAILED)
+    if (static_cast<void*>(base) == MAP_FAILED)
     {
         return nullptr;
     }
@@ -505,17 +508,16 @@ inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> std::
     return base;
 }
 
-inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
+template <class T>
+[[nodiscard]] inline auto map_pool_typed(core_state_t& state, std::size_t length) noexcept -> T*
 {
-    if (const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
-        length == 0 || mapped >= state.config.max_rss_bytes ||
-        length > state.config.max_rss_bytes - mapped)
+    if (!can_map(state, length))
     {
         return nullptr;
     }
-    auto* base = static_cast<std::byte*>(
+    auto* base = static_cast<T*>(
         ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (base == MAP_FAILED)
+    if (static_cast<void*>(base) == MAP_FAILED)
     {
         return nullptr;
     }
@@ -524,6 +526,17 @@ inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> 
 #endif
     state.counters.bytes_mmap += length;
     return base;
+}
+
+[[nodiscard]] inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
+{
+    return map_typed<std::byte>(state, length);
+}
+
+[[nodiscard]] inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept
+    -> std::byte*
+{
+    return map_pool_typed<std::byte>(state, length);
 }
 
 template <class T>
@@ -569,7 +582,7 @@ inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size
         return false;
     }
     const std::size_t length = grown * elem_bytes;
-    std::byte* fresh = map_bytes(state, length);
+    T* fresh = map_typed<T>(state, length);
     if (fresh == nullptr)
     {
         return false;
@@ -583,7 +596,7 @@ inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size
     {
         unmap_bytes(state, array.data, array.bytes);
     }
-    array.data = std::bit_cast<T*>(fresh);
+    array.data = fresh;
     array.bytes = length;
     array.capacity = grown;
     return true;
@@ -598,12 +611,12 @@ inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t n
         return false;
     }
     const std::size_t length = new_capacity * sizeof(T);
-    std::byte* fresh = map_bytes(state, length);
+    T* fresh = map_typed<T>(state, length);
     if (fresh == nullptr)
     {
         return false;
     }
-    mmap_array_t<T> fresh_table{std::bit_cast<T*>(fresh), length, new_capacity, 0};
+    mmap_array_t<T> fresh_table{fresh, length, new_capacity, 0};
     for (auto& slot : std::span<T>(fresh_table.data, new_capacity))
     {
         slot = T{};
