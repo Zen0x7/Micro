@@ -2387,32 +2387,61 @@ TEST(HandlerInvariants, MultipleSegmentsSecretWipeAndShutdownRelease)
 
     constexpr std::size_t kHandlerBytes = 32 << 10;
     constexpr std::size_t kHandlerAlignment = 65536;
+    constexpr std::size_t kStep = 4096;
+    constexpr std::size_t kStepsPerSegment = kHandlerBytes / kStep;
 
+    // budget_left() for an unbounded root is max_rss_bytes - total_accounted().
+    // The probe request always exceeds max_rss_bytes, so supplying_handler
+    // reports the exact headroom without consuming any core state.
     auto headroom = [&]() noexcept -> std::size_t
     {
+        const bool was_enabled = g_handler_supply_enabled;
         g_handler_supply_enabled = false;
-        reset_handler_probe();
-        (void)net.try_allocate(1 << 20, 4096);
+        (void)net.try_allocate(2 << 20, 4096);
+        g_handler_supply_enabled = was_enabled;
         return g_handler_budget_left;
     };
+
+    // Each 4096/4096 root request is an exact one-page dedicated mmap, unmapped
+    // on release. Fill to exhaustion first, then open a known headroom window by
+    // releasing whole pages: metadata growth and partial remainders cannot make
+    // the fill overshoot the target window.
     std::vector<std::byte*> fill;
-    while (headroom() >= 2 * kHandlerBytes + 512)
+    for (;;)
     {
-        auto f = net.try_allocate(64, 16);
-        ASSERT_TRUE(f.has_value());
+        const auto f = root.try_allocate(kStep, kStep);
+        if (!f)
+        {
+            break;
+        }
         fill.push_back(*f);
     }
-    ASSERT_GE(headroom(), 2 * kHandlerBytes);
+    ASSERT_LT(headroom(), kStep);
+    ASSERT_GE(fill.size(), 2 * kStepsPerSegment);
 
+    auto open_window = [&]() -> void
+    {
+        for (std::size_t i = 0; i < kStepsPerSegment; ++i)
+        {
+            ASSERT_FALSE(fill.empty());
+            EXPECT_TRUE(root.try_deallocate(fill.back(), kStep, kStep).has_value());
+            fill.pop_back();
+        }
+        const std::size_t left = headroom();
+        ASSERT_GE(left, kHandlerBytes);
+        ASSERT_LT(left, kHandlerBytes + kStep);
+    };
+
+    open_window();
     g_handler_supply_enabled = true;
     reset_handler_probe();
     const auto first = scope.try_allocate(kHandlerBytes, kHandlerAlignment, secret_t{});
-    ASSERT_TRUE(first.has_value())
-        << "err=" << static_cast<int>(first.error()) << " headroom=" << headroom();
+    ASSERT_TRUE(first.has_value()) << "err=" << static_cast<int>(first.error());
     expect_aligned(*first, kHandlerAlignment);
     fill_pattern(*first, 64, std::byte{0xD1});
     EXPECT_GE(root.stats().heap_bytes, kHandlerBytes);
 
+    open_window();
     const auto second = net.try_allocate(kHandlerBytes, kHandlerAlignment);
     ASSERT_TRUE(second.has_value()) << "err=" << static_cast<int>(second.error());
     expect_aligned(*second, kHandlerAlignment);
