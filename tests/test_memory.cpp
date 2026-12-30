@@ -3956,31 +3956,19 @@ TEST(ConfigInvariants, SmallRssRejectionAndLockFreeRegionContention)
                      memory_error_t::invalid_config);
         EXPECT_EQ(g_handler_calls, 1u);
     }
-#if !defined(MICRO_TESTS_INSTRUMENTED)
+    // Deterministic lock-free ownership-budget violation: hold the flag, then
+    // attempt a second acquisition on the same thread (no scheduler dependence).
     EXPECT_DEATH(
         {
-            process_memory_t<lock_free_t> root(small_config());
-            std::vector<std::thread> workers;
-            for (std::size_t i = 0; i < 12; ++i)
-            {
-                workers.emplace_back(
-                    [&]()
-                    {
-                        for (std::size_t j = 0; j < 64; ++j)
-                        {
-                            (void)root.region("contended", budget_t{0});
-                        }
-                    });
-            }
-            for (auto& worker : workers)
-            {
-                worker.join();
-            }
+            detail_root_guard_t root(small_config());
+            std::atomic_flag held{};
+            held.test_and_set();
+            const detail::spin_guard_t holder(*root.handle.root, held);
+            const detail::spin_guard_t contender(*root.handle.root, held);
+            (void)holder;
+            (void)contender;
         },
         ".*");
-#else
-    SUCCEED() << "lock-free contention death test skipped under instrumentation";
-#endif
 }
 
 namespace
