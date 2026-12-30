@@ -284,9 +284,9 @@ struct id_entry_t
     bool tombstone = false;
 };
 
-template <class T, class Pred>
-[[nodiscard]] inline auto probe_find(const mmap_array_t<T>& table, std::size_t start,
-                                     Pred matches) noexcept -> std::size_t
+template <class T, class M, class V>
+[[nodiscard]] inline auto probe_find(const mmap_array_t<T>& table, std::size_t start, M T::* field,
+                                     V value) noexcept -> std::size_t
 {
     const std::size_t mask = table.capacity - 1;
     std::size_t slot = start & mask;
@@ -297,7 +297,7 @@ template <class T, class Pred>
         {
             return kNoIndex;
         }
-        if (entry.active && matches(entry))
+        if (entry.active && entry.*field == value)
         {
             return slot;
         }
@@ -309,9 +309,7 @@ template <class T, class Pred>
 [[nodiscard]] inline auto find_id_slot(const mmap_array_t<id_entry_t>& table,
                                        const core_handle_t* owner_id) noexcept -> std::size_t
 {
-    return probe_find(table, hash_word(ptr_addr(owner_id)),
-                      [owner_id](const id_entry_t& entry) noexcept -> bool
-                      { return entry.id == owner_id; });
+    return probe_find(table, hash_word(ptr_addr(owner_id)), &id_entry_t::id, owner_id);
 }
 
 struct alloc_entry_t
