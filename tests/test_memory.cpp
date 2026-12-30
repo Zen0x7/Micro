@@ -16,6 +16,7 @@
 #include <expected>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <micro/memory/detail/side_table.hpp>
@@ -4630,6 +4631,893 @@ TEST(DetailCoreInvariants, ScopeEpochMismatchOnLiveRecord)
                  memory_error_t::foreign_pointer);
     EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
     detail::core_unregister(scope);
+}
+
+namespace
+{
+
+alignas(65536) std::array<std::byte, 4096> g_promotion_handler_bytes{};
+
+auto promotion_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_promotion_handler_bytes.data(), g_promotion_handler_bytes.size(), 65536,
+                     segment_origin_t::handler_supplied, &spsc_noop_release};
+}
+
+std::size_t g_malformed_handler_releases = 0;
+
+auto malformed_handler_release(segment_t& seg) noexcept -> void
+{
+    ++g_malformed_handler_releases;
+    seg.data = nullptr;
+}
+
+auto null_segment_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{nullptr, 4096, 16, segment_origin_t::handler_supplied, nullptr};
+}
+
+auto empty_segment_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_promotion_handler_bytes.data(), 0, 16, segment_origin_t::handler_supplied,
+                     &malformed_handler_release};
+}
+
+auto misaligned_segment_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_promotion_handler_bytes.data() + 8, 4096, 16,
+                     segment_origin_t::handler_supplied, &malformed_handler_release};
+}
+
+auto misaligned_segment_align_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_promotion_handler_bytes.data() + 16, 4096, 32,
+                     segment_origin_t::handler_supplied, &malformed_handler_release};
+}
+
+auto find_active_chunk_index(const detail::core_state_t& state, bool require_cached) noexcept
+    -> std::size_t
+{
+    for (std::size_t i = 0; i < state.arrays.chunks.capacity; ++i)
+    {
+        const auto& chunk = detail::checked_at(state.arrays.chunks, i);
+        if (chunk.links.active && (!require_cached || chunk.links.cached))
+        {
+            return i;
+        }
+    }
+    return detail::kNoIndex;
+}
+
+auto find_record_slot_for(const detail::core_state_t& state, const std::byte* ptr) noexcept
+    -> std::size_t
+{
+    for (std::size_t i = 0; i < state.arrays.records.capacity; ++i)
+    {
+        const auto& rec = detail::checked_at(state.arrays.records, i);
+        if (rec.occupied && rec.ptr == ptr)
+        {
+            return i;
+        }
+    }
+    return detail::kNoIndex;
+}
+
+} // namespace
+
+TEST(DetailCoreInvariants, InlineHelpersOverflowAndDefensiveAborts)
+{
+    detail::core_state_t state{};
+    state.config.max_rss_bytes = 4096;
+    state.config.growth_factor = 2;
+    EXPECT_TRUE(detail::needs_growth(0, 0));
+    EXPECT_FALSE(detail::needs_growth(0, 16));
+    EXPECT_TRUE(detail::needs_growth(11, 16));
+    EXPECT_EQ(detail::align_up(0, 16), 0u);
+    EXPECT_EQ(detail::align_up(7, 16), 16u);
+
+    EXPECT_FALSE(detail::can_map(state, 0));
+    EXPECT_TRUE(detail::can_map(state, 16));
+    state.counters.metadata_bytes = 4096;
+    EXPECT_FALSE(detail::can_map(state, 16));
+    EXPECT_EQ(detail::map_typed<std::size_t>(state, 16), nullptr);
+    EXPECT_EQ(detail::map_pool_typed<std::size_t>(state, 16), nullptr);
+    std::array<std::byte, 64> bytes{};
+    detail::unmap_bytes<std::byte>(state, nullptr, 0);
+    detail::unmap_bytes(state, bytes.data(), 0);
+    state.counters.metadata_bytes = 0;
+    EXPECT_DEATH(detail::unmap_bytes(state, bytes.data(), bytes.size()), ".*");
+
+    detail::mmap_array_t<std::size_t> huge{};
+    huge.capacity = std::numeric_limits<std::size_t>::max() / 2 + 1;
+    EXPECT_FALSE(detail::array_reserve<16>(state, huge, std::numeric_limits<std::size_t>::max()));
+    struct alignas(4096) oversized_t
+    {
+        std::array<std::byte, 4096> bytes{};
+    };
+    detail::mmap_array_t<oversized_t> huge_elems{};
+    huge_elems.capacity = std::numeric_limits<std::size_t>::max() / sizeof(oversized_t);
+    EXPECT_FALSE(detail::array_reserve<16>(state, huge_elems, huge_elems.capacity + 1));
+    detail::mmap_array_t<detail::id_entry_t> huge_id{};
+    EXPECT_FALSE(detail::grow_hash(state, huge_id, std::numeric_limits<std::size_t>::max(),
+                                   [](auto&, const auto&) {}));
+    detail::secure_zero(state, nullptr, 0);
+    detail::secure_zero(state, bytes.data(), 0);
+
+    EXPECT_DEATH((void)detail::checked_at(state.arrays.chunks, 0), ".*");
+    const detail::core_state_t& const_state = state;
+    EXPECT_DEATH((void)detail::checked_at(const_state.arrays.chunks, 0), ".*");
+
+    {
+        alignas(64) detail::sync_members<lock_free_t> sync{};
+        detail::core_state_t spin_state{};
+        spin_state.root.lock_free_sync = &sync;
+        sync.spin.test_and_set();
+        EXPECT_DEATH({ detail::spin_guard_t guard(spin_state); }, ".*");
+    }
+    {
+        detail_root_guard_t root(small_config());
+        auto& rstate = *root.handle.root;
+        detail::mmap_array_t<std::size_t> existing{};
+        ASSERT_TRUE(detail::array_reserve<16>(rstate, existing, 16));
+        detail::mmap_array_t<detail::id_entry_t> table{};
+        ASSERT_TRUE(detail::array_reserve<16>(rstate, table, 16));
+        {
+            const fault_guard_t guard(0);
+            EXPECT_FALSE(detail::array_reserve<16>(rstate, existing, 32));
+            EXPECT_FALSE(detail::grow_hash(rstate, table, 32, [](auto&, const auto&) {}));
+        }
+        detail::checked_at(table, 0) = detail::id_entry_t{.active = true};
+        EXPECT_TRUE(detail::grow_hash(rstate, table, 32,
+                                      [](auto& dst, const auto& entry) { dst.data[0] = entry; }));
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+TEST(DetailCoreInvariants, ForgedHotCachePromotionAndHandlerSecretEdges)
+{
+    {
+        detail_root_guard_t root(small_config());
+        detail::core_handle_t thread{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(thread, small_config(), &thread, "",
+                                                               0, detail::core_owner_kind_t::thread,
+                                                               &root.handle)
+                        .has_value());
+        const auto first = detail::core_allocate(thread, 16, 16, false);
+        ASSERT_TRUE(first.has_value());
+        ASSERT_TRUE(detail::core_deallocate(thread, *first, 16, 16).has_value());
+        auto& state = *root.handle.root;
+        const std::size_t idx = find_active_chunk_index(state, false);
+        ASSERT_NE(idx, detail::kNoIndex);
+        auto& chunk = detail::checked_at(state.arrays.chunks, idx);
+        const std::size_t reserved = thread.hot.hot_reserved;
+        ASSERT_GT(reserved, 0u);
+        chunk.layout.hot_owner = detail::kNoIndex;
+        chunk.layout.in_use -= reserved;
+        state.counters.bytes_in_use -= reserved;
+        state.counters.bytes_cached += reserved;
+        thread.hot.hot_data = nullptr;
+        thread.hot.hot_chunk = detail::kNoIndex;
+        thread.hot.hot_capacity = 0;
+        thread.hot.hot_reserved = 0;
+        thread.hot.hot_cursor = 0;
+        thread.hot.hot_live = 0;
+        for (auto& slot : thread.hot.hot_slots)
+        {
+            slot = detail::hot_alloc_t{};
+        }
+        chunk.links.cached = true;
+        chunk.links.prev_cached = detail::kNoIndex;
+        chunk.links.next_cached = detail::kNoIndex;
+        auto& pool = detail::checked_at(state.arrays.pools, state.arrays.pools.used - 1);
+        pool.cached_head = idx;
+        chunk.mapping.data = chunk.mapping.map_base + 15;
+        chunk.mapping.bytes = 8208;
+        const auto retry = detail::core_allocate(thread, 16, 16, false);
+        ASSERT_TRUE(retry.has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        ASSERT_TRUE(detail::core_deallocate(thread, *retry, 16, 16).has_value());
+        detail::core_unregister(thread);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &promotion_handler;
+        detail_root_guard_t root(cfg);
+        {
+            const auto warm = detail::core_allocate(root.handle, 1 << 20, 16, true);
+            ASSERT_TRUE(warm.has_value());
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *warm, 1 << 20, 16).has_value());
+        }
+        {
+            const fault_guard_t guard(0);
+            const auto plain = detail::core_allocate(root.handle, 1 << 20, 16, false);
+            ASSERT_TRUE(plain.has_value());
+            const auto secret = detail::core_allocate(root.handle, 1 << 20, 16, true);
+            ASSERT_TRUE(secret.has_value());
+            EXPECT_EQ(*secret, *plain);
+            EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *secret, 1 << 20, 16).has_value());
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *plain, 1 << 20, 16).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        detail_root_guard_t root(small_config());
+        auto& state = *root.handle.root;
+        const std::size_t saved_rss = state.config.max_rss_bytes;
+        state.config.max_rss_bytes =
+            state.counters.bytes_mmap + state.counters.metadata_bytes + state.counters.heap_bytes;
+        expect_error(detail::core_allocate(root.handle, 1 << 20, 16, false),
+                     memory_error_t::exhausted);
+        state.config.max_rss_bytes = saved_rss;
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        detail_root_guard_t root(small_config());
+        auto& state = *root.handle.root;
+        std::array<std::byte*, 2> live{};
+        for (auto& p : live)
+        {
+            const auto r = detail::core_allocate(root.handle, 64, 16, false);
+            ASSERT_TRUE(r.has_value());
+            p = *r;
+        }
+        auto& recs = state.arrays.records;
+        const std::size_t saved_cap = recs.capacity;
+        const std::size_t saved_used = recs.used;
+        recs.capacity = 2;
+        recs.used = 0;
+        for (std::size_t i = 0; i < 2; ++i)
+        {
+            auto& rec = detail::checked_at(recs, i);
+            rec.occupied = true;
+            rec.owner_index = root.handle.identity.owner_index;
+            rec.owner_epoch = root.handle.identity.epoch;
+        }
+        expect_error(detail::core_allocate(root.handle, 64, 16, false), memory_error_t::exhausted);
+        recs.capacity = saved_cap;
+        recs.used = saved_used;
+        for (auto* p : live)
+        {
+            EXPECT_TRUE(detail::core_deallocate(root.handle, p, 64, 16).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+TEST(DetailCoreInvariants, ForgedShutdownAndCleanupAbortGuards)
+{
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            auto& state = *root.handle.root;
+            const auto p = detail::core_allocate(root.handle, 64, 16, false);
+            EXPECT_TRUE(p.has_value());
+            const std::size_t idx = find_active_chunk_index(state, false);
+            ASSERT_NE(idx, detail::kNoIndex);
+            auto& chunk = detail::checked_at(state.arrays.chunks, idx);
+            chunk.layout.in_use = chunk.mapping.map_len + 1;
+            detail::core_shutdown(root.handle);
+            root.handle.root = nullptr;
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            detail::core_handle_t forged{};
+            forged.root = root.handle.root;
+            forged.initialized = true;
+            forged.identity.kind = detail::core_owner_kind_t::thread;
+            forged.identity.parent = &root.handle;
+            forged.identity.parent_epoch = root.handle.identity.epoch;
+            detail::cleanup_scope_handle(forged);
+            root.handle.root = nullptr;
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(tight_chunk_config());
+            auto& state = *root.handle.root;
+            const auto p = detail::core_allocate(root.handle, 64, 16, false);
+            ASSERT_TRUE(p.has_value());
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *p, 64, 16).has_value());
+            const std::size_t idx = find_active_chunk_index(state, true);
+            ASSERT_NE(idx, detail::kNoIndex);
+            state.counters.bytes_cached = 0;
+            detail::core_munmap(state, idx);
+            root.handle.root = nullptr;
+        },
+        ".*");
+}
+
+TEST(DetailSideTableInvariants, ForcedFatalFallbacks)
+{
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            auto& table = root.handle.root->arrays.id_map;
+            table.capacity = 2;
+            table.used = 0;
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                detail::checked_at(table, i) = detail::id_entry_t{.active = true};
+            }
+            detail::core_handle_t other{};
+            const fault_guard_t guard(0);
+            detail::side_table::register_resource(root.handle, &other, 0);
+            root.handle.root = nullptr;
+        },
+        "side-table mmap failure: resource registration");
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            auto& table = root.handle.root->arrays.side_handlers;
+            table.capacity = 2;
+            table.used = 0;
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                detail::checked_at(table, i) = detail::handler_rec_t{.active = true};
+            }
+            alignas(64) std::byte storage[64]{};
+            const auto reg = (detail::side_table::handler_segment_registration_t{
+                .ptr = storage, .bytes = 64, .release = &detail_handler_release});
+            const fault_guard_t guard(0);
+            detail::side_table::register_handler_segment(root.handle, reg);
+            root.handle.root = nullptr;
+        },
+        "side-table mmap failure: handler segment registration");
+}
+
+TEST(ConfigInvariants, EveryConfigClauseRejectsDeterministically)
+{
+    auto reject = [](auto mutate) noexcept -> void
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &rejecting_handler;
+        mutate(cfg);
+        detail::core_handle_t handle{};
+        reset_handler_probe();
+        const auto result = detail::core_init_checked<thread_safe_t>(
+            handle, cfg, &handle, "bad", 0, detail::core_owner_kind_t::root, nullptr);
+        expect_error(result, memory_error_t::invalid_config);
+        EXPECT_EQ(g_handler_calls, 1u);
+        EXPECT_EQ(handle.root, nullptr);
+    };
+
+    reject([](auto& c) { c.chunk_bytes = 0; });
+    reject([](auto& c) { c.chunk_bytes = 1024; });
+    reject([](auto& c) { c.small_threshold = 0; });
+    reject([](auto& c) { c.small_threshold = c.medium_threshold; });
+    reject([](auto& c) { c.medium_threshold = c.large_pool_max * 2; });
+    reject([](auto& c) { c.slabs_per_class = 0; });
+    reject([](auto& c) { c.thread_cache_cap = 0; });
+    reject([](auto& c) { c.max_rss_bytes = 1024; });
+    static constexpr std::array<std::size_t, 4> kUnalignedClasses{8, 16, 32, 64};
+    static constexpr std::array<std::size_t, 4> kNonPow2Classes{24, 48, 96, 192};
+    static constexpr std::array<std::size_t, 4> kNonDoublingClasses{16, 64, 128, 256};
+    reject([](auto& c) { c.size_classes = kUnalignedClasses; });
+    reject([](auto& c) { c.size_classes = kNonPow2Classes; });
+    reject([](auto& c) { c.size_classes = kNonDoublingClasses; });
+}
+
+TEST(DetailCoreInvariants, ForgedReconciliationAndHotCacheBoundaries)
+{
+    {
+        detail::core_state_t forged{};
+        forged.config.max_rss_bytes = 1 << 20;
+        forged.root.sync_kind = detail::sync_kind_t::single_thread;
+        detail::core_handle_t handle{};
+        handle.root = &forged;
+        forged.root.root_handle = &handle;
+        EXPECT_TRUE(detail::core_check_reconciliation(handle));
+        forged.counters.bytes_cached = 4096;
+        EXPECT_FALSE(detail::core_check_reconciliation(handle));
+        forged.counters.bytes_cached = 0;
+        forged.counters.bytes_mmap = 2048;
+        forged.counters.bytes_in_use = 2048;
+        forged.config.max_rss_bytes = 1024;
+        EXPECT_FALSE(detail::core_check_reconciliation(handle));
+        EXPECT_EQ(detail::core_stats(handle).bytes_in_use, 2048u);
+        detail::core_close(handle);
+        EXPECT_TRUE(handle.identity.closed);
+    }
+    {
+        detail_root_guard_t root(small_config());
+        detail::core_handle_t thread{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(thread, small_config(), &thread, "",
+                                                               0, detail::core_owner_kind_t::thread,
+                                                               &root.handle)
+                        .has_value());
+        const auto first = detail::core_allocate(thread, 16, 16, false);
+        ASSERT_TRUE(first.has_value());
+        ASSERT_TRUE(detail::core_deallocate(thread, *first, 16, 16).has_value());
+        for (auto& slot : thread.hot.hot_slots)
+        {
+            slot = detail::hot_alloc_t{
+                .ptr = g_promotion_handler_bytes.data() + 16, .charged = 16, .active = true};
+        }
+        expect_error(detail::core_deallocate(thread, g_promotion_handler_bytes.data(), 16, 16),
+                     memory_error_t::foreign_pointer);
+        for (auto& slot : thread.hot.hot_slots)
+        {
+            slot = detail::hot_alloc_t{};
+        }
+        thread.hot.hot_cursor = thread.hot.hot_capacity + 32;
+        const auto overflow = detail::core_allocate(thread, 16, 16, false);
+        ASSERT_TRUE(overflow.has_value());
+        ASSERT_TRUE(detail::core_deallocate(thread, *overflow, 16, 16).has_value());
+        thread.hot.hot_data = nullptr;
+        expect_error(detail::core_deallocate(thread, g_promotion_handler_bytes.data(), 16, 16),
+                     memory_error_t::foreign_pointer);
+        detail::core_unregister(thread);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+TEST(DetailCoreInvariants, ForgedCheckedAtAbortSweep)
+{
+    auto abort_case = [](auto forge, auto op) -> void
+    {
+        EXPECT_DEATH(
+            {
+                detail_root_guard_t root(small_config());
+                auto& state = *root.handle.root;
+                forge(state, root.handle);
+                op(root.handle, state);
+                root.handle.root = nullptr;
+            },
+            ".*");
+    };
+
+    abort_case(([](auto& state, auto&) { state.arrays.owners.capacity = 0; }),
+               ([](auto& handle, auto&) { (void)detail::core_allocate(handle, 16, 16, false); }));
+    abort_case(([](auto& state, auto&) { state.arrays.classes.capacity = 0; }),
+               ([](auto& handle, auto&) { (void)detail::core_allocate(handle, 16, 16, false); }));
+    abort_case(([](auto& state, auto&) { state.arrays.pools.capacity = 0; }),
+               ([](auto& handle, auto&) { (void)detail::core_allocate(handle, 16, 16, false); }));
+    abort_case((
+                   [](auto& state, auto& handle)
+                   {
+                       EXPECT_TRUE(detail::core_allocate(handle, 16, 16, false).has_value());
+                       state.arrays.slabs.capacity = 0;
+                   }),
+               ([](auto& handle, auto&) { (void)detail::core_allocate(handle, 16, 16, false); }));
+    abort_case((
+                   [](auto& state, auto& handle)
+                   {
+                       EXPECT_TRUE(detail::core_allocate(handle, 16, 16, false).has_value());
+                       state.arrays.chunks.capacity = 0;
+                   }),
+               ([](auto& handle, auto&) { (void)detail::core_allocate(handle, 16, 16, false); }));
+
+    std::byte* live_slab = nullptr;
+    abort_case(
+        (
+            [&](auto& state, auto& handle)
+            {
+                const auto r = detail::core_allocate(handle, 16, 16, false);
+                EXPECT_TRUE(r.has_value());
+                live_slab = *r;
+                state.arrays.chunks.capacity = 0;
+            }),
+        ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live_slab, 16, 16); }));
+    abort_case(
+        (
+            [&](auto& state, auto& handle)
+            {
+                const auto r = detail::core_allocate(handle, 16, 16, false);
+                EXPECT_TRUE(r.has_value());
+                live_slab = *r;
+                state.arrays.pools.capacity = 0;
+            }),
+        ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live_slab, 16, 16); }));
+
+    std::byte* live_large = nullptr;
+    abort_case((
+                   [&](auto& state, auto& handle)
+                   {
+                       const auto r = detail::core_allocate(handle, 20 << 10, 16, false);
+                       EXPECT_TRUE(r.has_value());
+                       live_large = *r;
+                       state.arrays.segments.capacity = 0;
+                   }),
+               ([&](auto& handle, auto&)
+                { (void)detail::core_deallocate(handle, live_large, 20 << 10, 16); }));
+    abort_case((
+                   [&](auto& state, auto& handle)
+                   {
+                       const auto r = detail::core_allocate(handle, 20 << 10, 16, false);
+                       EXPECT_TRUE(r.has_value());
+                       live_large = *r;
+                       state.arrays.chunks.capacity = 0;
+                   }),
+               ([&](auto& handle, auto&)
+                { (void)detail::core_deallocate(handle, live_large, 20 << 10, 16); }));
+    abort_case((
+                   [&](auto& state, auto& handle)
+                   {
+                       const auto r = detail::core_allocate(handle, 20 << 10, 16, false);
+                       EXPECT_TRUE(r.has_value());
+                       live_large = *r;
+                       state.arrays.large_buckets.capacity = 0;
+                   }),
+               ([&](auto& handle, auto&)
+                { (void)detail::core_deallocate(handle, live_large, 20 << 10, 16); }));
+
+    std::byte* live_handler = nullptr;
+    abort_case((
+                   [&](auto& state, auto& handle)
+                   {
+                       state.config.on_exhausted = &promotion_handler;
+                       {
+                           const fault_guard_t guard(0);
+                           const auto r = detail::core_allocate(handle, 1 << 20, 16, false);
+                           EXPECT_TRUE(r.has_value());
+                           live_handler = *r;
+                       }
+                       state.arrays.handlers.capacity = 0;
+                   }),
+               ([&](auto& handle, auto&)
+                { (void)detail::core_deallocate(handle, live_handler, 1 << 20, 16); }));
+
+    detail::core_handle_t forged_scope{};
+    abort_case((
+                   [&](auto& state, auto& handle)
+                   {
+                       ASSERT_TRUE(detail::core_init_checked<single_thread_t>(
+                                       forged_scope, small_config(), &forged_scope, "scope", 0,
+                                       detail::core_owner_kind_t::scope, &handle)
+                                       .has_value());
+                       state.arrays.owners.capacity = 0;
+                   }),
+               ([&](auto&, auto&) { (void)detail::core_scope_reset(forged_scope); }));
+
+    abort_case((
+                   [](auto& state, auto& handle)
+                   {
+                       state.arrays.ranges.used = 4;
+                       state.arrays.ranges.capacity = 2;
+                       (void)detail::side_table::is_secret_range(
+                           handle, reinterpret_cast<const std::byte*>(handle.name.data()));
+                   }),
+               ([](auto&, auto&) {}));
+
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            auto& state = *root.handle.root;
+            const auto p = detail::core_allocate(root.handle, 64, 16, false);
+            ASSERT_TRUE(p.has_value());
+            const std::size_t idx = find_active_chunk_index(state, false);
+            ASSERT_NE(idx, detail::kNoIndex);
+            auto& chunk = detail::checked_at(state.arrays.chunks, idx);
+            chunk.links.cached = true;
+            chunk.links.prev_cached = detail::kNoIndex;
+            chunk.links.next_cached = detail::kNoIndex;
+            auto& pool = detail::checked_at(state.arrays.pools, state.arrays.pools.used - 1);
+            pool.cached_head = idx;
+            state.config.max_rss_bytes = state.counters.bytes_mmap + state.counters.metadata_bytes +
+                                         state.counters.heap_bytes;
+            detail::core_munmap(state, idx);
+            root.handle.root = nullptr;
+        },
+        ".*");
+}
+
+TEST(DetailCoreInvariants, HandlerRejectionOverflowAndInitParentEdges)
+{
+    {
+        detail_root_guard_t root(small_config());
+        expect_error(detail::core_allocate(root.handle, 16, 0, false),
+                     memory_error_t::alignment_unsupported);
+        expect_error(detail::core_allocate(root.handle, 16, 3, false),
+                     memory_error_t::alignment_unsupported);
+        expect_error(
+            detail::core_allocate(root.handle, std::numeric_limits<std::size_t>::max(), 16, false),
+            memory_error_t::alignment_unsupported);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        g_malformed_handler_releases = 0;
+        const std::array<decltype(&null_segment_handler), 4> handlers{
+            &null_segment_handler, &empty_segment_handler, &misaligned_segment_handler,
+            &misaligned_segment_align_handler};
+        const std::array<memory_error_t, 4> expected{
+            memory_error_t::exhausted, memory_error_t::exhausted,
+            memory_error_t::alignment_unsupported, memory_error_t::alignment_unsupported};
+        for (std::size_t i = 0; i < handlers.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            memory_config_t cfg = small_config();
+            cfg.on_exhausted = handlers[i];
+            detail_root_guard_t root(cfg);
+            {
+                const fault_guard_t guard(0);
+                expect_error(detail::core_allocate(root.handle, 1 << 20, 16, false), expected[i]);
+            }
+            EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        }
+        EXPECT_EQ(g_malformed_handler_releases, 3u);
+    }
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &promotion_handler;
+        detail_root_guard_t root(cfg);
+        detail::core_handle_t scope{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(scope, cfg, &scope, "scope", 100,
+                                                               detail::core_owner_kind_t::scope,
+                                                               &root.handle)
+                        .has_value());
+        {
+            const auto warm = detail::core_allocate(root.handle, 1 << 20, 16, false);
+            ASSERT_TRUE(warm.has_value());
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *warm, 1 << 20, 16).has_value());
+        }
+        {
+            const fault_guard_t guard(0);
+            const auto shared = detail::core_allocate(root.handle, 1 << 20, 16, false);
+            ASSERT_TRUE(shared.has_value());
+            expect_error(detail::core_allocate(scope, 16, 16, true),
+                         memory_error_t::out_of_scope_budget);
+            ASSERT_TRUE(detail::core_deallocate(root.handle, *shared, 1 << 20, 16).has_value());
+        }
+        detail::core_unregister(scope);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &promotion_handler;
+        detail_root_guard_t root(cfg);
+        root.handle.root->arrays.handlers.capacity = 0;
+        {
+            const fault_guard_t guard(0);
+            expect_error(detail::core_allocate(root.handle, 1 << 20, 16, false),
+                         memory_error_t::exhausted);
+        }
+        EXPECT_EQ(detail::core_stats(root.handle).heap_bytes, 0u);
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        detail::core_handle_t child{};
+        expect_error(
+            detail::core_init_checked<single_thread_t>(child, small_config(), &child, "child", 0,
+                                                       detail::core_owner_kind_t::region, nullptr),
+            memory_error_t::invalid_config);
+        detail::core_handle_t stale_parent{};
+        EXPECT_FALSE(detail::core_init<single_thread_t>(child, small_config(), &child, "child", 0,
+                                                        detail::core_owner_kind_t::region,
+                                                        &stale_parent));
+    }
+    {
+        detail_root_guard_t root(small_config());
+        auto& state = *root.handle.root;
+        const std::size_t saved_classes = state.arrays.classes.used;
+        state.arrays.classes.used = 1;
+        const auto beyond = detail::core_allocate(root.handle, 64, 16, false);
+        state.arrays.classes.used = saved_classes;
+        ASSERT_TRUE(beyond.has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        ASSERT_TRUE(detail::core_deallocate(root.handle, *beyond, 64, 16).has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        detail_root_guard_t root(small_config());
+        auto& state = *root.handle.root;
+        detail::core_handle_t scope{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(
+                        scope, small_config(), &scope, "scope", 0, detail::core_owner_kind_t::scope,
+                        &root.handle)
+                        .has_value());
+        scope.bump.bump_offset = std::numeric_limits<std::size_t>::max() - 8;
+        const auto wrapped = detail::core_allocate(scope, 16, 16, false);
+        ASSERT_TRUE(wrapped.has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        ASSERT_TRUE(detail::core_deallocate(scope, *wrapped, 16, 16).has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        const std::size_t saved_page = state.root.page_size;
+        state.root.page_size = 0;
+        expect_error(detail::core_allocate(scope, 20 << 10, 16, false), memory_error_t::exhausted);
+        state.root.page_size = saved_page;
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        detail::core_unregister(scope);
+    }
+}
+
+TEST(DetailCoreInvariants, ForgedLinkIndexAbortSweep)
+{
+    auto death = [](auto forge, auto op) -> void
+    {
+        EXPECT_DEATH(
+            {
+                detail_root_guard_t root(small_config());
+                auto& state = *root.handle.root;
+                forge(state, root.handle);
+                op(root.handle, state);
+                root.handle.root = nullptr;
+            },
+            ".*");
+    };
+
+    for (std::size_t which = 0; which < 2; ++which)
+    {
+        SCOPED_TRACE(which);
+        std::byte* live = nullptr;
+        death((
+                  [&](auto& state, auto& handle)
+                  {
+                      const auto r = detail::core_allocate(handle, 16, 16, false);
+                      EXPECT_TRUE(r.has_value());
+                      live = *r;
+                      const std::size_t slot = find_record_slot_for(state, live);
+                      ASSERT_NE(slot, detail::kNoIndex);
+                      if (which == 0)
+                      {
+                          detail::checked_at(state.arrays.records, slot).prev_owner =
+                              state.arrays.records.capacity + 1;
+                      }
+                      else
+                      {
+                          detail::checked_at(state.arrays.records, slot).next_owner =
+                              state.arrays.records.capacity + 1;
+                      }
+                  }),
+              ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live, 16, 16); }));
+    }
+
+    for (std::size_t which = 0; which < 2; ++which)
+    {
+        SCOPED_TRACE(which);
+        death((
+                  [&](auto& state, auto& handle)
+                  {
+                      detail::core_handle_t scope{};
+                      ASSERT_TRUE(detail::core_init_checked<single_thread_t>(
+                                      scope, small_config(), &scope, "scope", 0,
+                                      detail::core_owner_kind_t::scope, &handle)
+                                      .has_value());
+                      const auto r = detail::core_allocate(scope, 64, 16, true);
+                      EXPECT_TRUE(r.has_value());
+                      const std::size_t slot = find_record_slot_for(state, *r);
+                      ASSERT_NE(slot, detail::kNoIndex);
+                      if (which == 0)
+                      {
+                          detail::checked_at(state.arrays.records, slot).prev_secret =
+                              state.arrays.records.capacity + 1;
+                      }
+                      else
+                      {
+                          detail::checked_at(state.arrays.records, slot).next_secret =
+                              state.arrays.records.capacity + 1;
+                      }
+                      (void)detail::core_deallocate(scope, *r, 64, 16);
+                  }),
+              ([](auto&, auto&) {}));
+    }
+
+    for (std::size_t which = 0; which < 2; ++which)
+    {
+        SCOPED_TRACE(which);
+        std::byte* live = nullptr;
+        death((
+                  [&](auto& state, auto& handle)
+                  {
+                      const auto r = detail::core_allocate(handle, 16, 16, false);
+                      EXPECT_TRUE(r.has_value());
+                      live = *r;
+                      const std::size_t slot = find_record_slot_for(state, live);
+                      ASSERT_NE(slot, detail::kNoIndex);
+                      auto& rec = detail::checked_at(state.arrays.records, slot);
+                      auto& slab = detail::checked_at(state.arrays.slabs, rec.slab_index);
+                      slab.linked = true;
+                      slab.free_count = slab.slot_count - 1;
+                      if (which == 0)
+                      {
+                          slab.prev_active = state.arrays.slabs.capacity + 1;
+                      }
+                      else
+                      {
+                          slab.next_active = state.arrays.slabs.capacity + 1;
+                      }
+                  }),
+              ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live, 16, 16); }));
+    }
+
+    SCOPED_TRACE("cached chunk pool index");
+    std::byte* live_chunk = nullptr;
+    death(
+        (
+            [&](auto& state, auto& handle)
+            {
+                const auto r = detail::core_allocate(handle, 16, 16, false);
+                EXPECT_TRUE(r.has_value());
+                live_chunk = *r;
+                const std::size_t idx = find_active_chunk_index(state, false);
+                ASSERT_NE(idx, detail::kNoIndex);
+                auto& chunk = detail::checked_at(state.arrays.chunks, idx);
+                chunk.layout.empty_slabs = chunk.layout.slab_count - 1;
+                chunk.links.pool_index = state.arrays.pools.capacity + 1;
+            }),
+        ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live_chunk, 16, 16); }));
+
+    SCOPED_TRACE("detach slab pool index");
+    std::byte* live_slab = nullptr;
+    death((
+              [&](auto& state, auto& handle)
+              {
+                  const auto r = detail::core_allocate(handle, 16, 16, false);
+                  EXPECT_TRUE(r.has_value());
+                  live_slab = *r;
+                  const std::size_t slot = find_record_slot_for(state, live_slab);
+                  ASSERT_NE(slot, detail::kNoIndex);
+                  auto& slab =
+                      detail::checked_at(state.arrays.slabs,
+                                         detail::checked_at(state.arrays.records, slot).slab_index);
+                  slab.pool_index = state.arrays.pools.capacity + 1;
+                  auto& chunk = detail::checked_at(state.arrays.chunks, slab.chunk_index);
+                  chunk.layout.empty_slabs = chunk.layout.slab_count - 1;
+              }),
+          ([&](auto& handle, auto&) { (void)detail::core_deallocate(handle, live_slab, 16, 16); }));
+}
+
+TEST(DetailCoreInvariants, PublicEntryDefensiveBoundaries)
+{
+    detail::core_handle_t empty{};
+    EXPECT_TRUE(detail::core_check_reconciliation(empty));
+    EXPECT_FALSE(detail::core_check_parent_epoch(empty));
+    detail::core_close(empty);
+    detail::core_unregister(empty);
+    EXPECT_TRUE(detail::core_check_reconciliation(empty));
+
+    detail_root_guard_t root(small_config());
+    auto& state = *root.handle.root;
+    detail::core_munmap(state, state.arrays.chunks.capacity);
+    for (std::size_t i = 0; i < state.arrays.chunks.capacity; ++i)
+    {
+        if (!detail::checked_at(state.arrays.chunks, i).links.active)
+        {
+            detail::core_munmap(state, i);
+            break;
+        }
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+
+    detail::core_handle_t scope{};
+    ASSERT_TRUE(detail::core_init_checked<single_thread_t>(scope, small_config(), &scope, "scope",
+                                                           0, detail::core_owner_kind_t::scope,
+                                                           &root.handle)
+                    .has_value());
+    const auto p = detail::core_allocate(scope, 64, 16, true);
+    ASSERT_TRUE(p.has_value());
+    const std::size_t slot = find_record_slot_for(state, *p);
+    ASSERT_NE(slot, detail::kNoIndex);
+    auto& rec = detail::checked_at(state.arrays.records, slot);
+    const auto saved_epoch = rec.owner_epoch;
+    const auto saved_index = rec.owner_index;
+    rec.owner_epoch = 0;
+    expect_error(detail::core_deallocate(scope, *p, 64, 16), memory_error_t::foreign_pointer);
+    rec.owner_epoch = saved_epoch;
+    rec.owner_index = state.arrays.owners.capacity + 1;
+    expect_error(detail::core_deallocate(scope, *p, 64, 16), memory_error_t::foreign_pointer);
+    rec.owner_index = saved_index;
+    ASSERT_TRUE(detail::core_deallocate(scope, *p, 64, 16).has_value());
+
+    scope.counters.bytes_in_use = 1000;
+    scope.budget = 100;
+    expect_error(detail::core_allocate(scope, 16, 16, false), memory_error_t::out_of_scope_budget);
+    scope.counters.bytes_in_use = 0;
+    scope.budget = 0;
+    detail::core_shutdown(scope);
+    EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    detail::core_close(scope);
+    expect_error(detail::core_allocate(scope, 16, 16, false), memory_error_t::shut_down);
+    detail::core_unregister(scope);
+    EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
 }
 
 } // namespace micro::memory::invariants
