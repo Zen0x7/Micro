@@ -5520,4 +5520,14 @@ TEST(DetailCoreInvariants, PublicEntryDefensiveBoundaries)
     EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
 }
 
+TEST(HelperInvariants, NullPointerDeallocateReportsForeignPointer)
+{
+    auto* resource = std::pmr::new_delete_resource();
+    expect_error(detail::try_deallocate(*resource, nullptr, 16, 16),
+                 memory_error_t::foreign_pointer);
+    const auto p = detail::try_allocate(*resource, 16, 16, false);
+    ASSERT_TRUE(p.has_value());
+    EXPECT_TRUE(detail::try_deallocate(*resource, *p, 16, 16).has_value());
+}
+
 } // namespace micro::memory::invariants

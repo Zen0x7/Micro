@@ -6,7 +6,6 @@
 #include <bit>
 #include <concepts>
 #include <cstddef>
-#include <cstdlib>
 #include <expected>
 #include <memory>
 #include <memory_resource>
@@ -155,12 +154,7 @@ template <class P> auto resource_deleter::operator()(P* ptr) const noexcept -> v
         return;
     }
     ptr->~P();
-    const auto result = detail::try_deallocate(
-        *res_, std::as_writable_bytes(std::span{ptr, 1}).data(), bytes_, alignment_);
-    if (!result.has_value())
-    {
-        std::abort();
-    }
+    res_->deallocate(std::as_writable_bytes(std::span{ptr, 1}).data(), bytes_, alignment_);
 }
 
 template <memory_rebind_copyable T>

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include <atomic>
-#include <cstdlib>
 #include <micro/memory/helpers.hpp>
 #include <new>
 #include <span>
@@ -40,11 +39,7 @@ allocation_guard::~allocation_guard() noexcept
 {
     if (armed && ptr != nullptr && res != nullptr)
     {
-        const auto result = try_deallocate(*res, ptr, bytes, alignment);
-        if (!result.has_value())
-        {
-            std::abort();
-        }
+        res->deallocate(ptr, bytes, alignment);
     }
 }
 

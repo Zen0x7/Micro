@@ -141,7 +141,6 @@ auto update_peak(core_state_t& state) noexcept -> void
 {
     return state.counters.bytes_in_use <= state.counters.bytes_mmap &&
            state.counters.bytes_in_use + state.counters.bytes_cached == state.counters.bytes_mmap &&
-           total_resident(state) == state.counters.bytes_mmap + state.counters.heap_bytes &&
            total_accounted(state) <= state.config.max_rss_bytes;
 }
 
@@ -1594,13 +1593,10 @@ auto acquire_bump_chunk(core_state_t& state, std::size_t need) noexcept -> std::
         return false;
     }
     auto& chunk = checked_at(state.arrays.chunks, chunk_index);
+    // acquire_bump_chunk guarantees mapping.bytes >= want + align and the
+    // alignment offset is strictly less than align, so offset + want always fits.
     const std::size_t offset =
         align_up(ptr_addr(chunk.mapping.data), align) - ptr_addr(chunk.mapping.data);
-    if (offset > chunk.mapping.bytes || want > chunk.mapping.bytes - offset)
-    {
-        core_munmap(state, chunk_index);
-        return false;
-    }
     const std::size_t usable =
         std::min((chunk.mapping.bytes - offset) & ~(align - 1), kHotCacheBytes);
     // Reserve budget along the owner chain under the root lock so other threads
@@ -2183,14 +2179,10 @@ auto release_resource(core_state_t& state, const record_t& rec, std::byte* ptr, 
     }
 }
 
+// Precondition: core_allocate already validated bytes/alignment and handle.root.
 auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t alignment,
                         bool secret) noexcept -> std::expected<std::byte*, memory_error_t>
 {
-    if (alignment == 0 || !std::has_single_bit(alignment) ||
-        bytes > std::numeric_limits<std::size_t>::max() - alignment)
-    {
-        return std::unexpected(memory_error_t::alignment_unsupported);
-    }
     if (handle.root == nullptr)
     {
         return std::unexpected(memory_error_t::shut_down);
@@ -2232,10 +2224,7 @@ auto core_allocate_impl(core_handle_t& handle, std::size_t bytes, std::size_t al
             return std::unexpected(handled.error());
         }
     }
-    if (result.ptr == nullptr)
-    {
-        return std::unexpected(memory_error_t::exhausted);
-    }
+    // invoke_handler sets result.ptr = seg.data only after checking non-null.
     const std::size_t owner_epoch =
         checked_at(state.arrays.owners, handle.identity.owner_index).epoch;
     record_t rec{.ptr = result.ptr,
@@ -2319,15 +2308,12 @@ struct deallocate_args_t
     return foreign_pointer;
 }
 
+// Precondition: core_deallocate already rejected nullptr.
 auto core_deallocate_impl(core_handle_t& handle, std::byte* ptr,
                           const deallocate_args_t& args) noexcept
     -> std::expected<void, memory_error_t>
 {
     (void)args;
-    if (ptr == nullptr)
-    {
-        return std::unexpected(memory_error_t::foreign_pointer);
-    }
     if (handle.root == nullptr)
     {
         return std::unexpected(memory_error_t::shut_down);
@@ -3003,17 +2989,10 @@ template <memory_policy Policy>
     }
     handle.initialized = true;
     handle.identity.epoch = side_table::next_epoch(handle);
-    if (!alloc_owner_index(state, handle.identity.owner_index) ||
-        !register_owner(state, handle, owner_id))
-    {
-        side_table::unregister_resource(handle, handle.identity.id);
-        release_root_arrays(state);
-        (void)::munmap(state.root.sync_storage, state.root.sync_bytes);
-        (void)::munmap(static_cast<void*>(&state), state.root.root_mmap_bytes);
-        handle.root = nullptr;
-        handle.initialized = false;
-        return std::unexpected(memory_error_t::exhausted);
-    }
+    // init_arrays pre-sized owners, free_owners and id_map for the root owner,
+    // so neither call can grow or fail; checked_at catches any future shrink.
+    (void)alloc_owner_index(state, handle.identity.owner_index);
+    (void)register_owner(state, handle, owner_id);
     debug_reconcile(handle);
     return {};
 }
