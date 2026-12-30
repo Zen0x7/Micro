@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <micro/memory/process_memory.hpp>
 #include <micro/memory/region.hpp>
 #include <micro/memory/scoped_memory.hpp>
@@ -57,5 +58,6 @@ int main()
 
     root.close();
     root.shutdown();
+    std::puts("contract-check: ok");
     return 0;
 }
