@@ -56,6 +56,7 @@ endfunction()
 micro_add_test_target(micro_tests fault_injection.cpp test_version.cpp test_memory.cpp)
 target_link_options(micro_tests PRIVATE
   $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=mmap>
+  $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=mmap64>
   $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=abort>
 )
 

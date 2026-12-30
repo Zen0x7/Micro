@@ -49,6 +49,21 @@ extern "C" auto __wrap_mmap(void* addr, std::size_t length, int prot, int flags,
     return __real_mmap(addr, length, prot, flags, fd, offset);
 }
 
+extern "C" auto __real_mmap64(void* addr, std::size_t length, int prot, int flags, int fd,
+                              off64_t offset) noexcept -> void*;
+
+extern "C" auto __wrap_mmap64(void* addr, std::size_t length, int prot, int flags, int fd,
+                              off64_t offset) noexcept -> void*
+{
+    const std::size_t index = tl_mmap_calls++;
+    if (tl_armed && index >= tl_fail_after)
+    {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return __real_mmap64(addr, length, prot, flags, fd, offset);
+}
+
 extern "C" auto __real_abort() noexcept -> void;
 
 #ifdef MICRO_TESTS_GCOV
