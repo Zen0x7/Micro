@@ -3,6 +3,7 @@
 #ifndef MICRO_MICRO_HPP
 #define MICRO_MICRO_HPP
 
+#include <micro/memory.hpp>
 #include <micro/version.hpp>
 
 namespace micro

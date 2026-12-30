@@ -20,6 +20,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ ccache
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -33,17 +37,52 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S . -B build \
+            -DCLANG_TIDY_EXE=/usr/bin/clang-tidy-21 \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
             -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMICRO_BUILD_TESTS=ON \
-            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+            -DMICRO_MEMORY_DEBUG=ON
       - name: build
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-        run: cmake --build build -j4
+        run: |
+          set -o pipefail
+          SECONDS=0
+          cmake --build build -j4 2>&1 | tee build.log
+          echo "MICRO_BUILD_SECONDS=$SECONDS" >> "$GITHUB_ENV"
       - name: test
         run: ctest --test-dir build --output-on-failure -j32
+      - name: compile-time and size budget gate
+        run: |
+          set -euo pipefail
+          max_tu=$(sed -n 's/^Elapsed time (seconds): \([0-9][0-9]*\.[0-9]*\).*/\1/p' build.log | sort -nr | head -n1 || true)
+          echo "slowest TU seconds: ${max_tu:-0}"
+          if [ -n "$max_tu" ] && [ "$(awk -v t="$max_tu" 'BEGIN { print (t > 300) ? 1 : 0 }')" = 1 ]; then
+            echo "single TU compile exceeded 300s"; exit 1
+          fi
+          if [ "${MICRO_BUILD_SECONDS:-0}" -gt 900 ]; then
+            echo "build exceeded 900s budget"; exit 1
+          fi
+          biggest_obj=$(find build -name '*.o' -not -path 'build/_deps/*' -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest object: $biggest_obj"
+          if [ "${biggest_obj%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "per-TU object exceeds 64 MiB"; exit 1
+          fi
+          biggest_bin=$(find build/tests -maxdepth 1 -type f -executable -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest test binary: $biggest_bin"
+          if [ "${biggest_bin%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "test binary exceeds 64 MiB"; exit 1
+          fi
+      - name: install
+        run: sudo cmake --install build
+      - name: contract test
+        run: |
+          cmake -S tests/contract -B build-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract -j4
+          ./build-contract/contract-check
 
   build-arm64:
     name: build (Release, arm64)
@@ -55,6 +94,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang clang-tidy clang-format mold ccache lcov
+          # Ubuntu 24.04 ships clang-tidy 18, whose frontend cannot parse C++23
+          # <expected> from libstdc++ 14; pin clang-tidy 21 as on amd64.
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -68,8 +113,10 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S . -B build \
+            -DCLANG_TIDY_EXE=/usr/bin/clang-tidy-21 \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=mold" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=mold" \
@@ -93,11 +140,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang mold
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - name: configure
         run: |
           cmake -S . -B build \
+            -DCLANG_TIDY_EXE=/usr/bin/clang-tidy-21 \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=mold" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=mold" \
             -DMICRO_BUILD_BENCHMARKS=ON \
@@ -105,7 +158,11 @@ jobs:
       - name: build
         run: cmake --build build -j4
       - name: run
-        run: ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+        run: |
+          ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+          if [ -x ./build/benchmarks/micro_bench_memory ]; then
+            ./build/benchmarks/micro_bench_memory --benchmark_min_time=0.1
+          fi
 
   sanitizer-arm64:
     name: sanitizer (${{ matrix.sanitizer }}, arm64)
@@ -120,6 +177,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang ccache
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y --no-install-recommends clang-tidy-21
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -139,8 +200,10 @@ jobs:
             undefined) flag="-fsanitize=undefined" ;;
           esac
           cmake -S . -B build \
+            -DCLANG_TIDY_EXE=/usr/bin/clang-tidy-21 \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="$flag -g -O1" \
             -DMICRO_BUILD_TESTS=ON \

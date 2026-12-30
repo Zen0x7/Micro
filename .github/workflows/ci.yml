@@ -38,13 +38,45 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMICRO_BUILD_TESTS=ON \
-            -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
+            -DMICRO_MEMORY_DEBUG=ON
       - name: build
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-        run: cmake --build build -j4
+        run: |
+          set -o pipefail
+          SECONDS=0
+          cmake --build build -j4 2>&1 | tee build.log
+          echo "MICRO_BUILD_SECONDS=$SECONDS" >> "$GITHUB_ENV"
       - name: test
         run: ctest --test-dir build --output-on-failure -j32
+      - name: compile-time and size budget gate
+        run: |
+          set -euo pipefail
+          max_tu=$(sed -n 's/^Elapsed time (seconds): \([0-9][0-9]*\.[0-9]*\).*/\1/p' build.log | sort -nr | head -n1 || true)
+          echo "slowest TU seconds: ${max_tu:-0}"
+          if [ -n "$max_tu" ] && [ "$(awk -v t="$max_tu" 'BEGIN { print (t > 300) ? 1 : 0 }')" = 1 ]; then
+            echo "single TU compile exceeded 300s"; exit 1
+          fi
+          if [ "${MICRO_BUILD_SECONDS:-0}" -gt 900 ]; then
+            echo "build exceeded 900s budget"; exit 1
+          fi
+          biggest_obj=$(find build -name '*.o' -not -path 'build/_deps/*' -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest object: $biggest_obj"
+          if [ "${biggest_obj%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "per-TU object exceeds 64 MiB"; exit 1
+          fi
+          biggest_bin=$(find build/tests -maxdepth 1 -type f -executable -printf '%s %p\n' | sort -nr | head -n1)
+          echo "largest test binary: $biggest_bin"
+          if [ "${biggest_bin%% *}" -gt $((64 * 1024 * 1024)) ]; then
+            echo "test binary exceeds 64 MiB"; exit 1
+          fi
+      - name: install
+        run: sudo cmake --install build
+      - name: contract test
+        run: |
+          cmake -S tests/contract -B build-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract -j4
+          ./build-contract/contract-check
 
   build:
     name: build (Release)
@@ -106,17 +138,19 @@ jobs:
       - name: build
         run: cmake --build build -j4
       - name: run
-        run: ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+        run: |
+          ./build/benchmarks/micro_bench --benchmark_min_time=0.1
+          if [ -x ./build/benchmarks/micro_bench_memory ]; then
+            ./build/benchmarks/micro_bench_memory --benchmark_min_time=0.1
+          fi
 
   format:
     name: format check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: install clang-format
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format
+      - name: install clang-format 21.1.6 (pinned)
+        run: python3 -m pip install --quiet 'clang-format==21.1.6'
       - name: check
         run: |
           find src include tests benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) -print0 \
@@ -175,13 +209,13 @@ jobs:
       - name: install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ lcov
+          sudo apt-get install -y --no-install-recommends g++ lcov gcovr
       - name: configure
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
+            -DCMAKE_CXX_FLAGS="--coverage -O1 -g" \
             -DMICRO_BUILD_TESTS=ON \
             -DCMAKE_INSTALL_PREFIX=/tmp/micro-install
       - name: build
@@ -190,9 +224,20 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j32
       - name: collect
         run: |
-          lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent
+          # gcov can emit spurious negative arc counts on atomic/lock-free code paths.
+          lcov --capture --directory build --output-file coverage.info --exclude '*/build/_deps/*' --ignore-errors version,inconsistent,negative
           lcov --remove coverage.info '/usr/*' '*/tests/*' --output-file coverage.info --ignore-errors version,inconsistent,unused
           genhtml coverage.info --output-directory coverage-html
+          gcovr --root . --object-directory build --sonarqube coverage.xml \
+            --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
+            --gcov-ignore-errors no_working_dir_found --gcov-ignore-errors source_not_found \
+            --exclude '_deps/.*' --exclude 'CMakeFiles/.*' \
+            --exclude 'tests/.*' --exclude 'benchmarks/.*'
+      - name: upload Sonar coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-sonar
+          path: coverage.xml
       - name: upload to codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
@@ -202,11 +247,16 @@ jobs:
 
   sonar:
     name: sonarcloud
+    needs: [coverage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: download Sonar coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-sonar
       - name: sonar scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
@@ -215,3 +265,4 @@ jobs:
           args: >
             -Dsonar.projectKey=Zen0x7_Micro
             -Dsonar.organization=zen0x7
+            -Dsonar.coverageReportPaths=coverage.xml
