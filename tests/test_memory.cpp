@@ -2139,6 +2139,7 @@ TEST(ConfigInvariants, InvalidConfigNotifiesExhaustionHandler)
         return out;
     }();
 
+#if !defined(MICRO_TESTS_ASAN) && !defined(__SANITIZE_THREAD__)
     for (const auto& cfg : bad_configs)
     {
         g_invalid_cfg_expected_budget = cfg.max_rss_bytes;
@@ -2175,6 +2176,9 @@ TEST(ConfigInvariants, InvalidConfigNotifiesExhaustionHandler)
             (void)root.stats();
         },
         ".*");
+#else
+    SUCCEED() << "invalid-config death tests skipped under ASan/TSan (fork interaction)";
+#endif
 }
 
 TEST(PolicyInvariants, LockFreeRootWithManyRegionsAndChildren)
