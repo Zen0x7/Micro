@@ -54,8 +54,7 @@ class pmr_resource_base : public std::pmr::memory_resource
         return static_cast<pmr_pointer_t>(dispatch_.allocate(this, bytes, alignment));
     }
 
-    auto do_deallocate(pmr_pointer_t ptr,
-                       std::size_t bytes, std::size_t alignment) -> void override
+    auto do_deallocate(pmr_pointer_t ptr, std::size_t bytes, std::size_t alignment) -> void override
     {
         dispatch_.deallocate(this, static_cast<std::byte*>(ptr), bytes, alignment);
     }
