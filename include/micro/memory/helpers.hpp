@@ -187,9 +187,11 @@ auto allocate_unique_impl(Resource& res,
         return std::unexpected(result.error());
     }
     allocation_guard guard(&res, *result, sizeof(T), alignof(T));
-    T* obj = ::new (static_cast<void*>(*result)) T(std::forward<Args>(args)...);
+    auto owned = std::unique_ptr<T, resource_deleter>(::new (static_cast<void*>(*result))
+                                                          T(std::forward<Args>(args)...),
+                                                      resource_deleter(res, sizeof(T), alignof(T)));
     guard.release();
-    return std::unique_ptr<T, resource_deleter>(obj, resource_deleter(res, sizeof(T), alignof(T)));
+    return owned;
 }
 
 } // namespace detail
