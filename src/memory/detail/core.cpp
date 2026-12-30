@@ -43,6 +43,12 @@ inline constexpr std::size_t kNameLimit = kNameBytes - 1;
 inline constexpr std::size_t kCanaryByteBits = 8;
 inline constexpr std::size_t kWordBits = 64;
 inline constexpr std::size_t kChunkBudgetSlots = 32;
+// Every size class and pool segment is at least kMinClassBytes aligned; the
+// base alignment must never drop below it just because max_align_t is smaller
+// on the target ABI (e.g. 8 bytes on s390x/armv7/ppc64le/riscv64).
+inline constexpr std::size_t kBaseAlignment = alignof(std::max_align_t) > kMinClassBytes
+                                                  ? alignof(std::max_align_t)
+                                                  : kMinClassBytes;
 
 auto release_root_arrays(core_state_t& state) noexcept -> void;
 
@@ -254,8 +260,7 @@ auto copy_name(std::array<char, kNameBytes>& dst, std::string_view src) noexcept
     {
         return nullptr;
     }
-    const std::size_t align =
-        alignment > alignof(std::max_align_t) ? alignment : alignof(std::max_align_t);
+    const std::size_t align = alignment > kBaseAlignment ? alignment : kBaseAlignment;
     const std::size_t offset = align_up(handle.hot.hot_cursor, align);
     if (offset > handle.hot.hot_capacity || span > handle.hot.hot_capacity - offset)
     {
@@ -1549,9 +1554,8 @@ auto acquire_bump_chunk(core_state_t& state, std::size_t need) noexcept -> std::
         }
         core_munmap(state, chunk_index);
     }
-    return acquire_chunk(
-        state, chunk_acquire_request_t{.pool_index = generic_pool,
-                                       .minimum_bytes = need + alignof(std::max_align_t)});
+    return acquire_chunk(state, chunk_acquire_request_t{.pool_index = generic_pool,
+                                                        .minimum_bytes = need + kBaseAlignment});
 }
 
 // Cold-path checkout of a private hot slab with a reserved budget headroom.
@@ -1568,7 +1572,7 @@ auto acquire_bump_chunk(core_state_t& state, std::size_t need) noexcept -> std::
     {
         return false;
     }
-    const std::size_t align = alignof(std::max_align_t);
+    const std::size_t align = kBaseAlignment;
     const std::size_t want = std::min(state.config.chunk_bytes, kHotCacheBytes);
     if (const std::size_t accounted = total_accounted(state);
         want < kMinClassBytes || accounted >= state.config.max_rss_bytes ||
@@ -1751,12 +1755,11 @@ struct alloc_result_t
 [[nodiscard]] auto estimate_charge(const core_state_t& state, std::size_t bytes,
                                    std::size_t alignment) noexcept -> std::size_t
 {
-    const std::size_t max_align = alignof(std::max_align_t);
     if (alignment > state.root.page_size)
     {
         return align_up(bytes, state.root.page_size) + (alignment - state.root.page_size);
     }
-    if (bytes <= state.config.medium_threshold && alignment <= max_align)
+    if (bytes <= state.config.medium_threshold && alignment <= kBaseAlignment)
     {
         const std::size_t class_index = class_index_for(state, bytes);
         if (class_index < state.arrays.classes.used)
@@ -1770,8 +1773,7 @@ struct alloc_result_t
 [[nodiscard]] auto slab_path_alloc(core_state_t& state, std::size_t bytes, std::size_t alignment,
                                    bool secret, alloc_result_t& result) noexcept -> bool
 {
-    if (const std::size_t max_align = alignof(std::max_align_t);
-        bytes > state.config.medium_threshold || alignment > max_align)
+    if (bytes > state.config.medium_threshold || alignment > kBaseAlignment)
     {
         return false;
     }
@@ -1840,9 +1842,8 @@ struct alloc_result_t
     {
         return false;
     }
-    const std::size_t max_align = alignof(std::max_align_t);
     const std::size_t span = bytes == 0 ? 1 : bytes;
-    const std::size_t align = alignment > max_align ? alignment : max_align;
+    const std::size_t align = alignment > kBaseAlignment ? alignment : kBaseAlignment;
     if (span > std::numeric_limits<std::size_t>::max() - align ||
         handle.bump.bump_offset > std::numeric_limits<std::size_t>::max() - (align - 1))
     {
@@ -1933,7 +1934,7 @@ struct alloc_result_t
 [[nodiscard]] auto large_path_alloc(core_state_t& state, std::size_t bytes, std::size_t alignment,
                                     bool secret, alloc_result_t& result) noexcept -> bool
 {
-    if (alignment > alignof(std::max_align_t) || bytes <= state.config.medium_threshold ||
+    if (alignment > kBaseAlignment || bytes <= state.config.medium_threshold ||
         bytes > state.config.large_pool_max)
     {
         return false;
@@ -1993,27 +1994,29 @@ struct dedicated_request_t
         return {};
     }
     const auto offset = static_cast<std::size_t>(align_up(ptr_addr(base), align) - ptr_addr(base));
+    const std::size_t usable = length - offset;
     auto* map_base = base;
     checked_at(state.arrays.chunks, chunk_index) =
-        chunk_t{.mapping = {.data = byte_slice(map_base, length, offset, (length - offset)).data(),
+        chunk_t{.mapping = {.data = byte_slice(map_base, length, offset, usable).data(),
                             .map_base = map_base,
-                            .bytes = length - offset,
+                            .bytes = usable,
                             .map_len = length,
                             .alignment = align,
                             .secret = request.secret},
-                .layout = {.in_use = length},
+                .layout = {.in_use = usable},
                 .links = {.origin = segment_origin_t::dedicated_mmap, .active = true}};
-    state.counters.bytes_in_use += length;
+    state.counters.bytes_in_use += usable;
+    state.counters.bytes_cached += offset;
     state.counters.chunk_count += 1;
     update_peak(state);
     if (request.secret)
     {
         side_table::register_secret_range(handle, map_base, byte_end(map_base, length));
     }
-    result.ptr = byte_slice(map_base, length, offset, (length - offset)).data();
+    result.ptr = byte_slice(map_base, length, offset, usable).data();
     result.path = path_t::huge;
     result.chunk_index = chunk_index;
-    result.charged = length;
+    result.charged = usable;
     result.secret = request.secret;
     return {};
 }
@@ -2701,9 +2704,8 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
     {
         return false;
     }
-    const std::size_t max_align = alignof(std::max_align_t);
     if (const std::size_t first = provided[0];
-        first < max_align || first < kMinClassBytes || !std::has_single_bit(first))
+        first < kBaseAlignment || !std::has_single_bit(first))
     {
         return false;
     }
@@ -2751,7 +2753,6 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
         return false;
     }
     state.arrays.pools.used = pool_count;
-    const std::size_t max_align = alignof(std::max_align_t);
     for (std::size_t class_idx = 0; class_idx < state.arrays.classes.used; ++class_idx)
     {
         const std::size_t class_bytes = checked_at(state.arrays.classes, class_idx);
@@ -2760,13 +2761,14 @@ auto core_unregister_impl(core_handle_t& handle) noexcept -> void
             const bool secret = secret_flag != 0;
             checked_at(state.arrays.pools, pool_index_for(class_idx, secret)) =
                 pool_t{.class_bytes = class_bytes,
-                       .base_alignment = max_align,
+                       .base_alignment = kBaseAlignment,
                        .secret = secret,
                        .initialized = true};
         }
     }
-    checked_at(state.arrays.pools, pool_count - 1) = pool_t{
-        .class_bytes = state.config.chunk_bytes, .base_alignment = max_align, .initialized = true};
+    checked_at(state.arrays.pools, pool_count - 1) = pool_t{.class_bytes = state.config.chunk_bytes,
+                                                            .base_alignment = kBaseAlignment,
+                                                            .initialized = true};
     return true;
 }
 
