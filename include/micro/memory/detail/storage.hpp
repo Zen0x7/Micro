@@ -24,6 +24,7 @@ inline constexpr std::size_t kNameBytes = 32;
 inline constexpr std::size_t kHotSlots = 16;
 
 struct core_state_t;
+struct core_handle_t;
 
 enum class core_owner_kind_t : std::uint8_t
 {
@@ -53,9 +54,54 @@ struct core_debug_counters_t
 
 struct hot_alloc_t
 {
-    void* ptr = nullptr;
+    std::byte* ptr = nullptr;
     std::size_t charged = 0;
     bool active = false;
+};
+
+struct core_handle_identity_t
+{
+    core_handle_t* parent = nullptr;
+    const core_handle_t* id = nullptr;
+    std::size_t owner_index = kNoIndex;
+    std::size_t epoch = 0;
+    std::size_t parent_epoch = 0;
+    std::size_t scope_depth = 0;
+    sync_kind_t sync_kind = sync_kind_t::single_thread;
+    core_owner_kind_t kind = core_owner_kind_t::root;
+    bool closed = false;
+};
+
+struct core_handle_counters_t
+{
+    std::size_t bytes_in_use = 0;
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    std::size_t pending_allocs = 0;
+    std::size_t pending_deallocs = 0;
+};
+
+struct core_handle_bump_t
+{
+    std::size_t bump_chunk = kNoIndex;
+    std::size_t bump_offset = 0;
+    std::size_t bump_generation = 0;
+    std::size_t secret_head = kNoIndex;
+};
+
+// Private hot-path cache: lives inside this resource's own storage and is
+// touched ONLY by the owning thread (no lock, no atomic, no shared state).
+// Budget headroom is reserved on the cold path and published to root-owned
+// hot_publish state so other threads never access these stack fields.
+struct core_handle_hot_t
+{
+    std::byte* hot_data = nullptr;
+    std::size_t hot_chunk = kNoIndex;
+    std::size_t hot_capacity = 0;
+    std::size_t hot_cursor = 0;
+    std::size_t hot_live = 0;
+    std::size_t hot_reserved = 0;
+    std::array<hot_alloc_t, kHotSlots> hot_slots{};
 };
 
 // Per-resource handle stored directly in its typed storage; no byte-array
@@ -63,38 +109,13 @@ struct hot_alloc_t
 struct core_handle_t
 {
     core_state_t* root = nullptr;
-    core_handle_t* parent = nullptr;
-    const void* id = nullptr;
-    std::size_t owner_index = kNoIndex;
-    std::size_t epoch = 0;
-    std::size_t parent_epoch = 0;
-    std::size_t scope_depth = 0;
-    std::size_t budget = 0;
-    std::size_t bytes_in_use = 0;
-    std::size_t allocations = 0;
-    std::size_t deallocations = 0;
-    std::size_t bump_chunk = kNoIndex;
-    std::size_t bump_offset = 0;
-    std::size_t bump_generation = 0;
-    std::size_t secret_head = kNoIndex;
     std::array<char, kNameBytes> name{};
-    // Private hot-path cache: lives inside this resource's own storage and is
-    // touched ONLY by the owning thread (no lock, no atomic, no shared state).
-    // Budget headroom is reserved on the cold path and published to root-owned
-    // hot_publish state so other threads never access these stack fields.
-    std::byte* hot_data = nullptr;
-    std::size_t hot_chunk = kNoIndex;
-    std::size_t hot_capacity = 0;
-    std::size_t hot_cursor = 0;
-    std::size_t hot_live = 0;
-    std::size_t hot_reserved = 0;
-    std::size_t pending_allocs = 0;
-    std::size_t pending_deallocs = 0;
-    std::array<hot_alloc_t, kHotSlots> hot_slots{};
-    sync_kind_t sync_kind = sync_kind_t::single_thread;
-    core_owner_kind_t kind = core_owner_kind_t::root;
-    bool closed = false;
+    std::size_t budget = 0;
     bool initialized = false;
+    core_handle_identity_t identity{};
+    core_handle_counters_t counters{};
+    core_handle_bump_t bump{};
+    core_handle_hot_t hot{};
 #ifdef MICRO_MEMORY_DEBUG
     core_debug_counters_t final_counters{};
 #endif
@@ -120,11 +141,13 @@ template <> struct sync_members<lock_free_t>
     std::atomic<std::size_t> consumer_seq{0};
     std::atomic_flag spin;
     std::atomic<std::thread::id> spin_owner;
+    std::atomic_flag side_spin;
 };
 
 template <> struct sync_members<thread_safe_t>
 {
-    std::recursive_mutex mutex;
+    std::mutex mutex;
+    std::mutex side_mutex;
     std::shared_mutex shared_mutex;
 };
 
@@ -141,10 +164,6 @@ template <> struct is_lock_or_atomic<std::atomic_flag> : std::true_type
 };
 
 template <> struct is_lock_or_atomic<std::mutex> : std::true_type
-{
-};
-
-template <> struct is_lock_or_atomic<std::recursive_mutex> : std::true_type
 {
 };
 
@@ -218,7 +237,9 @@ static_assert(is_lock_or_atomic_v<decltype(sync_members<lock_free_t>::producer_s
 static_assert(is_lock_or_atomic_v<decltype(sync_members<lock_free_t>::consumer_seq)>);
 static_assert(is_lock_or_atomic_v<decltype(sync_members<lock_free_t>::spin)>);
 static_assert(is_lock_or_atomic_v<decltype(sync_members<lock_free_t>::spin_owner)>);
+static_assert(is_lock_or_atomic_v<decltype(sync_members<lock_free_t>::side_spin)>);
 static_assert(is_lock_or_atomic_v<decltype(sync_members<thread_safe_t>::mutex)>);
+static_assert(is_lock_or_atomic_v<decltype(sync_members<thread_safe_t>::side_mutex)>);
 static_assert(is_lock_or_atomic_v<decltype(sync_members<thread_safe_t>::shared_mutex)>);
 static_assert(no_lock_no_atomic_storage<process_memory_storage<single_thread_t>>);
 static_assert(no_lock_no_atomic_storage<region_storage<single_thread_t>>);

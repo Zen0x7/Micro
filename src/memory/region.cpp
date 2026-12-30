@@ -16,8 +16,7 @@ namespace micro::memory
 template <class Policy>
 region_t<Policy>::region_t(process_memory_t<Policy>& parent, std::string_view name,
                            budget_t budget) noexcept
-    : detail::pmr_resource_base(detail::make_pmr_dispatch<region_t>()),
-      lifecycle_{detail::make_cleanup<region_t>(this), this}
+    : detail::pmr_resource_base(detail::make_pmr_dispatch<region_t>()), lifecycle_{this}
 {
     auto& handle = detail::init_core_handle(storage_);
     auto& parent_handle = detail::core_handle_of(parent.storage_);
@@ -65,21 +64,21 @@ auto region_t<Policy>::debug_counters() const noexcept -> detail::core_debug_cou
 
 template <class Policy>
 auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     return detail::core_allocate(detail::core_handle_of(storage_), bytes, alignment, false);
 }
 
 template <class Policy>
 auto region_t<Policy>::allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     (void)secret;
     return detail::core_allocate(detail::core_handle_of(storage_), bytes, alignment, true);
 }
 
 template <class Policy>
-auto region_t<Policy>::deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+auto region_t<Policy>::deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
     return detail::core_deallocate(detail::core_handle_of(storage_), ptr, bytes, alignment);

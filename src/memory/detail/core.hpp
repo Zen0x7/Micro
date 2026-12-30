@@ -73,14 +73,14 @@ template <class T> struct mmap_array_t
     return static_cast<std::size_t>(mixed);
 }
 
-[[nodiscard]] inline auto ptr_addr(const void* ptr) noexcept -> std::uintptr_t
+template <class T> [[nodiscard]] inline auto ptr_addr(const T* ptr) noexcept -> std::uintptr_t
 {
     return std::bit_cast<std::uintptr_t>(ptr);
 }
 
-[[nodiscard]] inline auto addr_ptr(std::uintptr_t addr) noexcept -> void*
+[[nodiscard]] inline auto addr_ptr(std::uintptr_t addr) noexcept -> std::byte*
 {
-    return std::bit_cast<void*>(addr);
+    return std::bit_cast<std::byte*>(addr);
 }
 
 [[nodiscard]] inline auto byte_slice(std::byte* base, std::size_t length, std::size_t offset,
@@ -94,11 +94,10 @@ template <class T> struct mmap_array_t
     return std::to_address(std::span<std::byte>(base, length).end());
 }
 
-[[nodiscard]] inline auto const_byte_end(const void* base, std::size_t length) noexcept -> const
-    void*
+[[nodiscard]] inline auto const_byte_end(const std::byte* base, std::size_t length) noexcept
+    -> const std::byte*
 {
-    return std::to_address(
-        std::span<const std::byte>(static_cast<const std::byte*>(base), length).end());
+    return std::to_address(std::span<const std::byte>(base, length).end());
 }
 
 template <class T> inline auto checked_at(mmap_array_t<T>& array, std::size_t index) noexcept -> T&
@@ -141,15 +140,18 @@ struct pool_t
     bool initialized = false;
 };
 
-struct chunk_t
+struct chunk_mapping_t
 {
     std::byte* data = nullptr;
     std::byte* map_base = nullptr;
     std::size_t bytes = 0;
     std::size_t map_len = 0;
     std::size_t alignment = 0;
-    std::size_t pool_index = kNoIndex;
-    std::size_t class_index = kNoIndex;
+    bool secret = false;
+};
+
+struct chunk_layout_t
+{
     std::size_t slab_head = kNoIndex;
     std::size_t slab_count = 0;
     std::size_t empty_slabs = 0;
@@ -161,14 +163,26 @@ struct chunk_t
     std::size_t in_use = 0; // bytes of map_len currently charged to bytes_in_use
     std::size_t bump_generation = 0;
     std::size_t hot_owner = kNoIndex;
+};
+
+struct chunk_links_t
+{
+    std::size_t pool_index = kNoIndex;
+    std::size_t class_index = kNoIndex;
     std::size_t bump_next = kNoIndex;
     std::size_t next_free = kNoIndex;
     std::size_t prev_cached = kNoIndex;
     std::size_t next_cached = kNoIndex;
     segment_origin_t origin = segment_origin_t::root_chunk;
-    bool secret = false;
     bool cached = false;
     bool active = false;
+};
+
+struct chunk_t
+{
+    chunk_mapping_t mapping{};
+    chunk_layout_t layout{};
+    chunk_links_t links{};
 };
 
 struct slab_t
@@ -236,7 +250,7 @@ struct record_t
 
 struct handler_rec_t
 {
-    void* ptr = nullptr;
+    std::byte* ptr = nullptr;
     std::size_t bytes = 0;
     std::size_t alignment = 0;
     bool secret = false;
@@ -254,7 +268,7 @@ struct secret_range_t
 
 struct owner_rec_t
 {
-    const void* id = nullptr;
+    const core_handle_t* id = nullptr;
     core_handle_t* handle = nullptr;
     std::thread::id owner_tid;
     std::size_t epoch = 0;
@@ -266,7 +280,7 @@ struct owner_rec_t
 
 struct id_entry_t
 {
-    const void* id = nullptr;
+    const core_handle_t* id = nullptr;
     std::size_t owner_index = kNoIndex;
     bool active = false;
     bool tombstone = false;
@@ -274,8 +288,8 @@ struct id_entry_t
 
 struct alloc_entry_t
 {
-    const void* id = nullptr;
-    void* ptr = nullptr;
+    const core_handle_t* id = nullptr;
+    std::byte* ptr = nullptr;
     std::size_t bytes = 0;
     std::size_t alignment = 0;
     std::size_t epoch = 0;
@@ -287,7 +301,7 @@ struct alloc_entry_t
 
 struct canary_entry_t
 {
-    const void* ptr = nullptr;
+    const std::byte* ptr = nullptr;
     std::size_t bytes = 0;
     std::size_t canary = 0;
     bool active = false;
@@ -328,20 +342,19 @@ struct core_debug_counters_atomic_t
 
     [[nodiscard]] auto snapshot() const noexcept -> core_debug_counters_t
     {
-        return {.lock_acquisitions = lock_acquisitions.load(std::memory_order_relaxed),
-                .atomic_acquisitions = atomic_acquisitions.load(std::memory_order_relaxed),
-                .bzero_calls = bzero_calls.load(std::memory_order_relaxed),
-                .mmap_calls = mmap_calls.load(std::memory_order_relaxed),
-                .munmap_calls = munmap_calls.load(std::memory_order_relaxed)};
+        return {.lock_acquisitions = lock_acquisitions.load(),
+                .atomic_acquisitions = atomic_acquisitions.load(),
+                .bzero_calls = bzero_calls.load(),
+                .mmap_calls = mmap_calls.load(),
+                .munmap_calls = munmap_calls.load()};
     }
 };
 #endif
 
-struct core_state_t
+struct core_root_meta_t
 {
     core_handle_t* root_handle = nullptr;
-    memory_config_t config{};
-    void* sync_storage = nullptr;
+    std::byte* sync_storage = nullptr;
     std::size_t sync_bytes = 0;
     sync_kind_t sync_kind = sync_kind_t::single_thread;
     std::size_t root_mmap_bytes = 0;
@@ -349,7 +362,10 @@ struct core_state_t
     std::size_t epoch_counter = 0;
     std::size_t live_children = 0;
     std::size_t next_chunk_bytes = 0;
+};
 
+struct core_arrays_t
+{
     mmap_array_t<std::size_t> classes{};
     mmap_array_t<pool_t> pools{};
     mmap_array_t<chunk_t> chunks{};
@@ -361,7 +377,6 @@ struct core_state_t
     mmap_array_t<handler_rec_t> side_handlers{};
     mmap_array_t<secret_range_t> ranges{};
     mmap_array_t<owner_rec_t> owners{};
-    std::array<hot_owner_atomic_t, kHotAtomicSlots> hot_atomics{};
     mmap_array_t<id_entry_t> id_map{};
     mmap_array_t<alloc_entry_t> debug_allocs{};
     mmap_array_t<canary_entry_t> debug_canaries{};
@@ -370,7 +385,15 @@ struct core_state_t
     mmap_array_t<std::size_t> free_slabs{};
     mmap_array_t<std::size_t> free_segments{};
     mmap_array_t<std::size_t> free_owners{};
+};
 
+struct core_hot_state_t
+{
+    std::array<hot_owner_atomic_t, kHotAtomicSlots> hot_atomics{};
+};
+
+struct core_counters_t
+{
     std::size_t bytes_mmap = 0;
     std::size_t bytes_in_use = 0;
     std::size_t bytes_cached = 0;
@@ -386,21 +409,35 @@ struct core_state_t
 #endif
 };
 
+struct core_state_t
+{
+    memory_config_t config{};
+    core_root_meta_t root{};
+    core_arrays_t arrays{};
+    core_hot_state_t hot{};
+    core_counters_t counters{};
+};
+
 inline constexpr std::size_t kLockFreeOwnershipBudget = 64;
 
 // Core state is root-owned: the root's compile-time Policy selects its
 // synchronization. single_thread_t takes no lock; lock_free_t transfers
 // ownership with a bounded atomic acquisition (atomics only, no unbounded spin
-// and no mutex); thread_safe_t uses the root's recursive_mutex. A child
-// resource never inherits the root's lock on its private hot path. Contention
-// beyond the bounded budget is a hard contract violation, never a silent
-// fallback to a locked path.
+// and no mutex); thread_safe_t uses the root's std::mutex. A child resource
+// never inherits the root's lock on its private hot path. Contention beyond the
+// bounded budget is a hard contract violation, never a silent fallback to a
+// locked path.
 class spin_guard_t
 {
   public:
     explicit spin_guard_t(core_state_t& state) noexcept
-        : sync_(*std::launder(static_cast<sync_members<lock_free_t>*>(state.sync_storage))),
-          held_(acquire(state))
+        : spin_guard_t(state,
+                       std::bit_cast<sync_members<lock_free_t>*>(state.root.sync_storage)->spin)
+    {
+    }
+
+    spin_guard_t(core_state_t& state, std::atomic_flag& flag) noexcept
+        : flag_(flag), held_(acquire(state, flag))
     {
     }
 
@@ -413,96 +450,98 @@ class spin_guard_t
     {
         if (held_)
         {
-            sync_.spin.clear(std::memory_order_release);
+            flag_.clear();
         }
     }
 
   private:
-    [[nodiscard]] auto acquire(core_state_t& state) noexcept -> bool
+    [[nodiscard]] auto acquire(core_state_t& state, std::atomic_flag& flag) noexcept -> bool
     {
         for (std::size_t attempt = 0; attempt < kLockFreeOwnershipBudget; ++attempt)
         {
 #ifdef MICRO_MEMORY_DEBUG
-            state.debug_counters.atomic_acquisitions.fetch_add(1, std::memory_order_relaxed);
+            state.counters.debug_counters.atomic_acquisitions.fetch_add(1);
 #endif
-            if (!sync_.spin.test_and_set(std::memory_order_acquire))
+            if (!flag.test_and_set())
             {
 #ifdef MICRO_MEMORY_DEBUG
-                state.debug_counters.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
+                state.counters.debug_counters.lock_acquisitions.fetch_add(1);
 #endif
-                sync_.spin_owner.store(std::this_thread::get_id(), std::memory_order_release);
+                std::bit_cast<sync_members<lock_free_t>*>(state.root.sync_storage)
+                    ->spin_owner.store(std::this_thread::get_id());
                 return true;
             }
         }
         std::abort();
     }
 
-    sync_members<lock_free_t>& sync_;
+    std::atomic_flag& flag_;
     bool held_;
 };
 
 [[nodiscard]] inline auto total_mapped(const core_state_t& state) noexcept -> std::size_t
 {
-    return state.bytes_mmap + state.metadata_bytes;
+    return state.counters.bytes_mmap + state.counters.metadata_bytes;
 }
 
-inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> void*
+inline auto map_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
 {
-    const std::size_t mapped = total_mapped(state) + state.heap_bytes;
-    if (length == 0 || mapped >= state.config.max_rss_bytes ||
+    if (const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
+        length == 0 || mapped >= state.config.max_rss_bytes ||
         length > state.config.max_rss_bytes - mapped)
     {
         return nullptr;
     }
-    void* base =
-        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* base = static_cast<std::byte*>(
+        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (base == MAP_FAILED)
     {
         return nullptr;
     }
 #ifdef MICRO_MEMORY_DEBUG
-    state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
+    state.counters.debug_counters.mmap_calls.fetch_add(1);
 #endif
-    state.metadata_bytes += length;
+    state.counters.metadata_bytes += length;
     return base;
 }
 
-inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> void*
+inline auto map_pool_bytes(core_state_t& state, std::size_t length) noexcept -> std::byte*
 {
-    const std::size_t mapped = total_mapped(state) + state.heap_bytes;
-    if (length == 0 || mapped >= state.config.max_rss_bytes ||
+    if (const std::size_t mapped = total_mapped(state) + state.counters.heap_bytes;
+        length == 0 || mapped >= state.config.max_rss_bytes ||
         length > state.config.max_rss_bytes - mapped)
     {
         return nullptr;
     }
-    void* base =
-        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* base = static_cast<std::byte*>(
+        ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (base == MAP_FAILED)
     {
         return nullptr;
     }
 #ifdef MICRO_MEMORY_DEBUG
-    state.debug_counters.mmap_calls.fetch_add(1, std::memory_order_relaxed);
+    state.counters.debug_counters.mmap_calls.fetch_add(1);
 #endif
-    state.bytes_mmap += length;
+    state.counters.bytes_mmap += length;
     return base;
 }
 
-inline auto unmap_bytes(core_state_t& state, void* base, std::size_t length) noexcept -> void
+template <class T>
+inline auto unmap_bytes(core_state_t& state, T* base, std::size_t length) noexcept -> void
 {
     if (base == nullptr || length == 0)
     {
         return;
     }
-    if (length > state.metadata_bytes)
+    if (length > state.counters.metadata_bytes)
     {
         std::abort();
     }
     (void)::munmap(base, length);
 #ifdef MICRO_MEMORY_DEBUG
-    state.debug_counters.munmap_calls.fetch_add(1, std::memory_order_relaxed);
+    state.counters.debug_counters.munmap_calls.fetch_add(1);
 #endif
-    state.metadata_bytes -= length;
+    state.counters.metadata_bytes -= length;
 }
 
 template <std::size_t InitialCapacity, class T>
@@ -530,7 +569,7 @@ inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size
         return false;
     }
     const std::size_t length = grown * elem_bytes;
-    void* fresh = map_bytes(state, length);
+    std::byte* fresh = map_bytes(state, length);
     if (fresh == nullptr)
     {
         return false;
@@ -544,7 +583,7 @@ inline auto array_reserve(core_state_t& state, mmap_array_t<T>& array, std::size
     {
         unmap_bytes(state, array.data, array.bytes);
     }
-    array.data = static_cast<T*>(fresh);
+    array.data = std::bit_cast<T*>(fresh);
     array.bytes = length;
     array.capacity = grown;
     return true;
@@ -559,12 +598,12 @@ inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t n
         return false;
     }
     const std::size_t length = new_capacity * sizeof(T);
-    void* fresh = map_bytes(state, length);
+    std::byte* fresh = map_bytes(state, length);
     if (fresh == nullptr)
     {
         return false;
     }
-    mmap_array_t<T> fresh_table{static_cast<T*>(fresh), length, new_capacity, 0};
+    mmap_array_t<T> fresh_table{std::bit_cast<T*>(fresh), length, new_capacity, 0};
     for (auto& slot : std::span<T>(fresh_table.data, new_capacity))
     {
         slot = T{};
@@ -585,22 +624,24 @@ inline auto grow_hash(core_state_t& state, mmap_array_t<T>& table, std::size_t n
     return true;
 }
 
-inline auto secure_zero(core_state_t& state, void* ptr, std::size_t length) noexcept -> void
+inline auto secure_zero(core_state_t& state, std::byte* ptr, std::size_t length) noexcept -> void
 {
     if (ptr == nullptr || length == 0)
     {
         return;
     }
 #ifdef MICRO_MEMORY_DEBUG
-    state.debug_counters.bzero_calls.fetch_add(1, std::memory_order_relaxed);
+    state.counters.debug_counters.bzero_calls.fetch_add(1);
+#else
+    (void)state;
 #endif
 #ifdef __GLIBC__
     ::explicit_bzero(ptr, length);
 #else
-    volatile auto* target = static_cast<volatile unsigned char*>(ptr);
+    auto* target = static_cast<volatile std::byte*>(ptr);
     for (std::size_t idx = 0; idx < length; ++idx)
     {
-        target[idx] = 0;
+        target[idx] = std::byte{0};
     }
     asm volatile("" : : "r"(ptr) : "memory");
 #endif
@@ -629,20 +670,21 @@ inline auto debug_poison(std::span<std::byte> region, std::size_t canary) noexce
 auto core_thread_token() noexcept -> std::size_t;
 
 template <memory_policy Policy>
-auto core_init_checked(core_handle_t& handle, const memory_config_t& cfg, const void* owner_id,
-                       std::string_view name, std::size_t budget, core_owner_kind_t kind,
-                       core_handle_t* parent) noexcept -> std::expected<void, memory_error_t>;
+auto core_init_checked(core_handle_t& handle, const memory_config_t& cfg,
+                       const core_handle_t* owner_id, std::string_view name, std::size_t budget,
+                       core_owner_kind_t kind, core_handle_t* parent) noexcept
+    -> std::expected<void, memory_error_t>;
 
 template <memory_policy Policy>
-auto core_init(core_handle_t& handle, const memory_config_t& cfg, const void* owner_id,
+auto core_init(core_handle_t& handle, const memory_config_t& cfg, const core_handle_t* owner_id,
                std::string_view name, std::size_t budget, core_owner_kind_t kind,
                core_handle_t* parent) noexcept -> bool;
 
-auto core_rebind(core_handle_t& handle, const void* new_id) noexcept -> void;
+auto core_rebind(core_handle_t& handle, const core_handle_t* new_id) noexcept -> void;
 auto core_unregister(core_handle_t& handle) noexcept -> void;
 auto core_allocate(core_handle_t& handle, std::size_t bytes, std::size_t alignment,
-                   bool secret) noexcept -> std::expected<void*, memory_error_t>;
-auto core_deallocate(core_handle_t& handle, void* ptr, std::size_t bytes,
+                   bool secret) noexcept -> std::expected<std::byte*, memory_error_t>;
+auto core_deallocate(core_handle_t& handle, std::byte* ptr, std::size_t bytes,
                      std::size_t alignment) noexcept -> std::expected<void, memory_error_t>;
 auto core_scope_reset(core_handle_t& handle) noexcept -> std::expected<void, memory_error_t>;
 auto core_stats(const core_handle_t& handle) noexcept -> memory_stats_t;
@@ -655,11 +697,11 @@ auto core_debug_counters(const core_handle_t& handle) noexcept -> core_debug_cou
 #endif
 
 auto core_munmap(core_state_t& state, std::size_t chunk_index) noexcept -> void;
-auto core_register_secret_range(core_handle_t& handle, const void* begin, const void* end) noexcept
-    -> void;
-auto core_unregister_secret_range(core_handle_t& handle, const void* begin,
-                                  const void* end) noexcept -> void;
-auto core_is_secret_address(const core_handle_t& handle, const void* ptr) noexcept -> bool;
+auto core_register_secret_range(core_handle_t& handle, const std::byte* begin,
+                                const std::byte* end) noexcept -> void;
+auto core_unregister_secret_range(core_handle_t& handle, const std::byte* begin,
+                                  const std::byte* end) noexcept -> void;
+auto core_is_secret_address(const core_handle_t& handle, const std::byte* ptr) noexcept -> bool;
 
 } // namespace micro::memory::detail
 

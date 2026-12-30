@@ -114,7 +114,7 @@ template <class Policy> auto expect_reconciled(const process_memory_t<Policy>& r
     EXPECT_LE(s.total_resident, s.peak_resident);
 }
 
-auto fill_pattern(void* p, std::size_t bytes, std::byte pattern) noexcept -> void
+auto fill_pattern(std::byte* p, std::size_t bytes, std::byte pattern) noexcept -> void
 {
     if (p != nullptr && bytes != 0)
     {
@@ -122,7 +122,7 @@ auto fill_pattern(void* p, std::size_t bytes, std::byte pattern) noexcept -> voi
     }
 }
 
-auto expect_aligned(const void* p, std::size_t alignment) -> void
+auto expect_aligned(const std::byte* p, std::size_t alignment) -> void
 {
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % alignment, 0u);
@@ -130,25 +130,25 @@ auto expect_aligned(const void* p, std::size_t alignment) -> void
 
 template <class T>
 concept fallible_resource = requires(T& res, std::size_t bytes, std::size_t alignment) {
-    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<void*, memory_error_t>>;
+    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
 };
 
 template <fallible_resource R>
 auto try_alloc(R& res, std::size_t bytes, std::size_t alignment) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     return res.allocate(bytes, alignment);
 }
 
 template <class Policy>
 auto try_alloc(scoped_memory_t<Policy>& res, std::size_t bytes, std::size_t alignment) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     return detail::try_allocate(res, bytes, alignment, false);
 }
 
 template <class R>
-auto try_dealloc(R& res, void* p, std::size_t bytes, std::size_t alignment) noexcept
+auto try_dealloc(R& res, std::byte* p, std::size_t bytes, std::size_t alignment) noexcept
     -> std::expected<void, memory_error_t>
 {
     return res.deallocate(p, bytes, alignment);
@@ -241,14 +241,15 @@ auto supplying_handler(std::size_t want, std::size_t alignment, std::size_t budg
     {
         return std::unexpected(memory_error_t::exhausted);
     }
-    void* p = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
-                  ? ::operator new(want, std::align_val_t{alignment}, std::nothrow)
-                  : ::operator new(want, std::nothrow);
-    if (p == nullptr)
+    auto* raw = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
+                    ? ::operator new(want, std::align_val_t{alignment}, std::nothrow)
+                    : ::operator new(want, std::nothrow);
+    if (raw == nullptr)
     {
         return std::unexpected(memory_error_t::exhausted);
     }
-    return segment_t{p, want, alignment, segment_origin_t::handler_supplied, &handler_release};
+    return segment_t{static_cast<std::byte*>(raw), want, alignment,
+                     segment_origin_t::handler_supplied, &handler_release};
 }
 
 auto spsc_noop_release(segment_t& seg) noexcept -> void
@@ -301,7 +302,7 @@ auto run_trace(std::uint64_t seed, std::size_t steps) -> trace_result_t
     constexpr std::size_t kSlots = 64;
     struct slot_t
     {
-        void* p = nullptr;
+        std::byte* p = nullptr;
         std::size_t bytes = 0;
         std::size_t alignment = 1;
         int tier = 0;
@@ -339,7 +340,8 @@ auto run_trace(std::uint64_t seed, std::size_t steps) -> trace_result_t
                 const int tier = static_cast<int>(rng.pick(3));
                 const memory_stats_t before = root.stats();
 
-                std::expected<void*, memory_error_t> r = std::unexpected(memory_error_t::exhausted);
+                std::expected<std::byte*, memory_error_t> r =
+                    std::unexpected(memory_error_t::exhausted);
                 if (tier == 0)
                 {
                     r = try_alloc(root, bytes, alignment);
@@ -519,7 +521,7 @@ TEST(CompileTimeInvariants, MovePreservesBindingAndAssignmentIsDeleted)
     auto mem = net.thread<single_thread_t>();
     auto moved_mem = std::move(mem);
     auto& base_mem = static_cast<std::pmr::memory_resource&>(moved_mem);
-    void* p = base_mem.allocate(64, alignof(std::max_align_t));
+    std::byte* p = static_cast<std::byte*>(base_mem.allocate(64, alignof(std::max_align_t)));
     EXPECT_GE(net.stats().bytes_in_use, 64u);
     expect_region_name(moved_mem.stats(), "network");
     base_mem.deallocate(p, 64, alignof(std::max_align_t));
@@ -837,7 +839,7 @@ TEST(MemoryOriginInvariants, OverAlignedRequestsHonourAlignment)
     {
         for (const std::size_t size : kSizes)
         {
-            const std::array<std::expected<void*, memory_error_t>, 3> results{
+            const std::array<std::expected<std::byte*, memory_error_t>, 3> results{
                 root.allocate(size, alignment), net.allocate(size, alignment),
                 try_alloc(scope, size, alignment)};
             for (const auto& r : results)
@@ -1153,7 +1155,7 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
                 {
                     return;
                 }
-                *static_cast<std::size_t*>(*r) = i;
+                std::memcpy(*r, &i, sizeof(i));
                 segment_t chunk{*r, sizeof(std::size_t), alignof(std::size_t),
                                 segment_origin_t::root_chunk, &spsc_noop_release};
                 bool enqueued = false;
@@ -1193,7 +1195,8 @@ TEST(ConcurrencyInvariants, SpscHandoffHasNoLostOrDoubleChunk)
                     continue;
                 }
                 spins = 0;
-                const std::size_t seq = *static_cast<const std::size_t*>(r->data);
+                std::size_t seq = 0;
+                std::memcpy(&seq, r->data, sizeof(seq));
                 if (seq >= kChunks || seen[seq])
                 {
                     return;
@@ -1326,7 +1329,7 @@ TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
     fill_pattern(*r, kBytes, std::byte{0xA5});
     EXPECT_TRUE(scope.deallocate(*r, kBytes, kAlign).has_value());
 
-    const volatile auto* wiped = static_cast<const volatile std::byte*>(*r);
+    const volatile std::byte* wiped = *r;
     for (std::size_t i = 0; i < kBytes; ++i)
     {
         EXPECT_EQ(static_cast<unsigned char>(wiped[i]), 0u) << "secret byte " << i << " not wiped";
@@ -1336,7 +1339,7 @@ TEST(RegionAndSecretInvariants, SecretBlockWipedOnRelease)
     ASSERT_TRUE(reused.has_value());
     if (*reused == *r)
     {
-        const volatile auto* bytes = static_cast<const volatile std::byte*>(*reused);
+        const volatile std::byte* bytes = *reused;
         for (std::size_t i = 0; i < kBytes; ++i)
         {
             EXPECT_EQ(static_cast<unsigned char>(bytes[i]), 0u);
@@ -1424,13 +1427,13 @@ TEST(RegionAndSecretInvariants, ThreadMemoryAttributedToExactlyOneRegion)
     expect_region_name(orm_mem.stats(), "orm");
 
     auto& net_base = static_cast<std::pmr::memory_resource&>(net_mem);
-    void* p = net_base.allocate(128, 16);
+    std::byte* p = static_cast<std::byte*>(net_base.allocate(128, 16));
     EXPECT_GE(net.stats().bytes_in_use, 128u);
     EXPECT_EQ(orm.stats().bytes_in_use, 0u);
     net_base.deallocate(p, 128, 16);
 
     auto& orm_base = static_cast<std::pmr::memory_resource&>(orm_mem);
-    void* q = orm_base.allocate(128, 16);
+    std::byte* q = static_cast<std::byte*>(orm_base.allocate(128, 16));
     EXPECT_GE(orm.stats().bytes_in_use, 128u);
     EXPECT_EQ(net.stats().bytes_in_use, 0u);
     orm_base.deallocate(q, 128, 16);
@@ -1521,7 +1524,7 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
 
     constexpr std::size_t kHandlerBytes = 128 << 10;
     constexpr std::size_t kHandlerAlignment = 8192; // mmap needs one extra alignment page.
-    std::vector<void*> fill;
+    std::vector<std::byte*> fill;
     auto accounted_headroom = [&]() noexcept -> std::size_t
     {
         g_handler_supply_enabled = false;
@@ -1540,7 +1543,7 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     }
     while (accounted_headroom() < kHandlerBytes && !fill.empty())
     {
-        void* back = fill.back();
+        std::byte* back = fill.back();
         fill.pop_back();
         EXPECT_TRUE(net.deallocate(back, 1, 4096).has_value());
     }
@@ -1570,7 +1573,7 @@ TEST(RegionAndSecretInvariants, HandlerSuppliedHeapSegmentCountedInHeapBytes)
     EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
     expect_reconciled(root);
 
-    for (void* p : fill)
+    for (std::byte* p : fill)
     {
         EXPECT_TRUE(net.deallocate(p, 1, 4096).has_value());
     }

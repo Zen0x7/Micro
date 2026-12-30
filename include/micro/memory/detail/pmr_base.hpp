@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory_resource>
+#include <type_traits>
 
 namespace micro::memory::detail
 {
@@ -17,9 +18,12 @@ struct core_debug_counters_t;
 class pmr_resource_base : public std::pmr::memory_resource
 {
   public:
-    using allocate_fn_t = auto (*)(void*, std::size_t, std::size_t) -> void*;
-    using deallocate_fn_t = auto (*)(void*, void*, std::size_t, std::size_t) -> void;
-    using is_equal_fn_t = auto (*)(const void*, const std::pmr::memory_resource*) noexcept -> bool;
+    using allocate_fn_t = auto (*)(pmr_resource_base* self, std::size_t bytes,
+                                   std::size_t alignment) -> std::byte*;
+    using deallocate_fn_t = auto (*)(pmr_resource_base* self, std::byte* ptr, std::size_t bytes,
+                                     std::size_t alignment) -> void;
+    using is_equal_fn_t = auto (*)(const pmr_resource_base* self,
+                                   const std::pmr::memory_resource* other) noexcept -> bool;
 
     struct dispatch_t
     {
@@ -41,14 +45,19 @@ class pmr_resource_base : public std::pmr::memory_resource
     auto operator=(pmr_resource_base&&) -> pmr_resource_base& = default;
 
   private:
-    auto do_allocate(std::size_t bytes, std::size_t alignment) -> void* override
+    // The virtual std::pmr::memory_resource boundary is fixed by the standard
+    // library; pmr_pointer_t aliases that inherited contract type.
+    using pmr_pointer_t = void*;
+
+    auto do_allocate(std::size_t bytes, std::size_t alignment) -> pmr_pointer_t override
     {
-        return dispatch_.allocate(this, bytes, alignment);
+        return static_cast<pmr_pointer_t>(dispatch_.allocate(this, bytes, alignment));
     }
 
-    auto do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) -> void override
+    auto do_deallocate(pmr_pointer_t ptr,
+                       std::size_t bytes, std::size_t alignment) -> void override
     {
-        dispatch_.deallocate(this, ptr, bytes, alignment);
+        dispatch_.deallocate(this, static_cast<std::byte*>(ptr), bytes, alignment);
     }
 
     [[nodiscard]] auto do_is_equal(const std::pmr::memory_resource& other) const noexcept
@@ -62,8 +71,12 @@ class pmr_resource_base : public std::pmr::memory_resource
 
 template <class Derived> struct pmr_dispatch_impl
 {
-    static auto allocate(void* self, std::size_t bytes, std::size_t alignment) -> void*
+    static_assert(std::is_base_of_v<pmr_resource_base, Derived>);
+
+    static auto allocate(pmr_resource_base* self, std::size_t bytes, std::size_t alignment)
+        -> std::byte*
     {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
         const auto result = static_cast<Derived*>(self)->allocate(bytes, alignment);
         if (!result)
         {
@@ -72,19 +85,20 @@ template <class Derived> struct pmr_dispatch_impl
         return *result;
     }
 
-    static auto deallocate(void* self, void* ptr, std::size_t bytes, std::size_t alignment) noexcept
-        -> void
+    static auto deallocate(pmr_resource_base* self, std::byte* ptr, std::size_t bytes,
+                           std::size_t alignment) noexcept -> void
     {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
         if (!static_cast<Derived*>(self)->deallocate(ptr, bytes, alignment))
         {
             std::abort();
         }
     }
 
-    [[nodiscard]] static auto is_equal(const void* self,
+    [[nodiscard]] static auto is_equal(const pmr_resource_base* self,
                                        const std::pmr::memory_resource* other) noexcept -> bool
     {
-        return self == static_cast<const void*>(other);
+        return static_cast<const std::pmr::memory_resource*>(self) == other;
     }
 };
 
@@ -96,10 +110,17 @@ template <class Derived>
             .is_equal = &pmr_dispatch_impl<Derived>::is_equal};
 }
 
-struct lifecycle_guard_t
+template <class Derived> struct lifecycle_cleanup_impl
 {
-    lifecycle_guard_t(void (*cleanup_fn)(void* owner) noexcept, void* self) noexcept
-        : cleanup(cleanup_fn), owner(self)
+    static auto cleanup(Derived* owner) noexcept -> void
+    {
+        owner->cleanup_resources();
+    }
+};
+
+template <class Owner, void (*Cleanup)(Owner*) noexcept> struct lifecycle_guard_t
+{
+    explicit lifecycle_guard_t(Owner* self) noexcept : owner(self)
     {
     }
 
@@ -108,34 +129,20 @@ struct lifecycle_guard_t
     lifecycle_guard_t(lifecycle_guard_t&&) = delete;
     auto operator=(lifecycle_guard_t&&) -> lifecycle_guard_t& = delete;
 
-    ~lifecycle_guard_t() noexcept;
-
-    void (*cleanup)(void* owner) noexcept = nullptr;
-    void* owner = nullptr;
-};
-
-inline lifecycle_guard_t::~lifecycle_guard_t() noexcept
-{
-    if (cleanup != nullptr)
+    ~lifecycle_guard_t() noexcept
     {
-        cleanup(owner);
+        if (owner != nullptr)
+        {
+            Cleanup(owner);
+        }
     }
-}
 
-template <class Derived> struct lifecycle_cleanup_impl
-{
-    static auto cleanup(void* owner) noexcept -> void
-    {
-        static_cast<Derived*>(owner)->cleanup_resources();
-    }
+    Owner* owner = nullptr;
 };
 
 template <class Derived>
-[[nodiscard]] auto make_cleanup(void* owner) noexcept -> void (*)(void*) noexcept
-{
-    (void)owner;
-    return &lifecycle_cleanup_impl<Derived>::cleanup;
-}
+using scoped_lifecycle_guard_t =
+    lifecycle_guard_t<Derived, &lifecycle_cleanup_impl<Derived>::cleanup>;
 
 } // namespace micro::memory::detail
 

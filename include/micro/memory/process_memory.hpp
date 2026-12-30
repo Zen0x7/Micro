@@ -38,11 +38,13 @@ template <class Policy = thread_safe_t> class process_memory_t : public detail::
     [[nodiscard]] auto debug_counters() const noexcept -> detail::core_debug_counters_t;
 #endif
 
+    using std::pmr::memory_resource::allocate;
+    using std::pmr::memory_resource::deallocate;
     auto allocate(std::size_t bytes, std::size_t alignment) noexcept
-        -> std::expected<void*, memory_error_t>;
+        -> std::expected<std::byte*, memory_error_t>;
     auto allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
-        -> std::expected<void*, memory_error_t>;
-    auto deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+        -> std::expected<std::byte*, memory_error_t>;
+    auto deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void, memory_error_t>;
 
   private:
@@ -54,7 +56,8 @@ template <class Policy = thread_safe_t> class process_memory_t : public detail::
         std::size_t used = 0;
         std::size_t capacity = 0;
         std::size_t map_bytes = 0;
-        std::byte* slots = nullptr;
+        std::byte* map_base = nullptr;
+        region_t<Policy>* slots = nullptr;
     };
 
     [[nodiscard]] static auto make_region_block() noexcept -> region_block_t*;
@@ -64,7 +67,7 @@ template <class Policy = thread_safe_t> class process_memory_t : public detail::
 
     alignas(std::max_align_t) detail::process_memory_storage<Policy> storage_;
     region_block_t* region_blocks_ = nullptr;
-    detail::lifecycle_guard_t lifecycle_;
+    detail::scoped_lifecycle_guard_t<process_memory_t> lifecycle_;
 };
 
 } // namespace micro::memory

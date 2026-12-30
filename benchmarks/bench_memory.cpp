@@ -151,7 +151,7 @@ static void BM_SizeClass_PopPush(benchmark::State& state)
     auto& reg = root.region("sizeclass", budget_t{0});
     constexpr std::array<std::size_t, 3> kSizes{16, 32, 64};
 
-    std::vector<void*> live;
+    std::vector<std::byte*> live;
     live.reserve(occupancy);
     for (std::size_t i = 0; i < occupancy; ++i)
     {
@@ -170,7 +170,7 @@ static void BM_SizeClass_PopPush(benchmark::State& state)
         for (std::size_t i = 0; i < kProbe; ++i)
         {
             const std::size_t bytes = kSizes[cursor++ % kSizes.size()];
-            void* ptr = must(reg.allocate(bytes, kAlign));
+            std::byte* ptr = must(reg.allocate(bytes, kAlign));
             benchmark::DoNotOptimize(ptr);
             must(reg.deallocate(ptr, bytes, kAlign));
         }
@@ -226,7 +226,7 @@ static void BM_ScopeReset_O1(benchmark::State& state)
             // Fault root metadata pages before the timed window so page-fault
             // cost does not depend on the number of live objects.
             benchmark::DoNotOptimize(root.stats().bytes_in_use);
-            std::vector<void*> live;
+            std::vector<std::byte*> live;
             live.reserve(objects);
             for (std::size_t i = 0; i < objects; ++i)
             {
@@ -297,7 +297,7 @@ static void BM_Large_DedicatedMmap(benchmark::State& state)
     for (auto _ : state)
     {
         const std::size_t bytes = kLargeSizes[cursor++ % kLargeSizes.size()];
-        void* ptr = must(reg.allocate(bytes, kAlign));
+        std::byte* ptr = must(reg.allocate(bytes, kAlign));
         benchmark::DoNotOptimize(ptr);
         must(reg.deallocate(ptr, bytes, kAlign));
     }
@@ -313,14 +313,14 @@ static void BM_Large_PooledTier(benchmark::State& state)
 
     // Pre-carve chunks, keep one set of segments live, and prime each bucket
     // with a free segment so the timed path never has to acquire a chunk.
-    std::vector<void*> warm;
+    std::vector<std::byte*> warm;
     for (const std::size_t bytes : kLargeSizes)
     {
         for (std::size_t i = 0; i < 8; ++i)
         {
             warm.push_back(must(reg.allocate(bytes, kAlign)));
         }
-        void* probe = must(reg.allocate(bytes, kAlign));
+        std::byte* probe = must(reg.allocate(bytes, kAlign));
         must(reg.deallocate(probe, bytes, kAlign));
     }
     const std::size_t mmap_before = root.stats().bytes_mmap;
@@ -329,7 +329,7 @@ static void BM_Large_PooledTier(benchmark::State& state)
     for (auto _ : state)
     {
         const std::size_t bytes = kLargeSizes[cursor++ % kLargeSizes.size()];
-        void* ptr = must(reg.allocate(bytes, kAlign));
+        std::byte* ptr = must(reg.allocate(bytes, kAlign));
         benchmark::DoNotOptimize(ptr);
         must(reg.deallocate(ptr, bytes, kAlign));
     }
@@ -385,7 +385,7 @@ static void BM_AlignmentWaste(benchmark::State& state)
     for (auto _ : state)
     {
         std::uint64_t rng = 0x9E3779B97F4A7C15ULL;
-        std::vector<void*> ptrs;
+        std::vector<std::byte*> ptrs;
         ptrs.reserve(kSamples);
         std::size_t requested = 0;
         const std::size_t before = reg.stats().bytes_in_use;
@@ -446,19 +446,19 @@ static void BM_ThreadSafe_HotVsRefill(benchmark::State& state)
     // scope.allocate on 16 KiB would advance the bump cursor without bound.
     auto allocate = [&](std::size_t want) noexcept
     { return refill ? thread.allocate(want, kAlign) : scope.allocate(want, kAlign); };
-    auto deallocate = [&](void* ptr, std::size_t want) noexcept
+    auto deallocate = [&](std::byte* ptr, std::size_t want) noexcept
     { return refill ? thread.deallocate(ptr, want, kAlign) : scope.deallocate(ptr, want, kAlign); };
 
     for (std::size_t i = 0; i < 256; ++i)
     {
-        void* warm = must(allocate(bytes));
+        std::byte* warm = must(allocate(bytes));
         must(deallocate(warm, bytes));
     }
     const std::size_t mmap_before = root.stats().bytes_mmap;
 
     for (auto _ : state)
     {
-        void* ptr = must(allocate(bytes));
+        std::byte* ptr = must(allocate(bytes));
         benchmark::DoNotOptimize(ptr);
         must(deallocate(ptr, bytes));
     }
@@ -516,7 +516,7 @@ static void BM_ThreadScaling(benchmark::State& state)
                         const auto c0 = now_cpu_ns();
                         for (std::size_t i = 0; i < kOpsPerWorker; ++i)
                         {
-                            void* ptr = must(scope.allocate(64, kAlign));
+                            std::byte* ptr = must(scope.allocate(64, kAlign));
                             benchmark::DoNotOptimize(ptr);
                             must(scope.deallocate(ptr, 64, kAlign));
                         }
@@ -655,12 +655,12 @@ auto release_owned_chunk(segment_t& seg) noexcept -> void
 
 [[nodiscard]] auto make_owned_chunk() noexcept -> segment_t
 {
-    void* raw = ::operator new(kChunkBytes, std::align_val_t{kChunkAlign});
+    auto* raw = ::operator new(kChunkBytes, std::align_val_t{kChunkAlign});
     if (raw == nullptr)
     {
         std::abort();
     }
-    return segment_t{.data = raw,
+    return segment_t{.data = static_cast<std::byte*>(raw),
                      .bytes = kChunkBytes,
                      .alignment = kChunkAlign,
                      .origin = segment_origin_t::handler_supplied,
@@ -780,7 +780,7 @@ static void BM_Baseline_Comparison(benchmark::State& state)
 
     for (auto _ : state)
     {
-        void* ptr = res->allocate(64, kAlign);
+        std::byte* ptr = static_cast<std::byte*>(res->allocate(64, kAlign));
         benchmark::DoNotOptimize(ptr);
         res->deallocate(ptr, 64, kAlign);
     }
@@ -796,12 +796,12 @@ static void BM_RetentionAttack(benchmark::State& state)
     constexpr std::size_t kNeighbours = 10000;
     process_memory_t<single_thread_t> root(bench_config());
     auto& reg = root.region("retention", budget_t{0});
-    std::vector<void*> pinned;
+    std::vector<std::byte*> pinned;
     pinned.reserve(kPinnedSlabs);
 
     for (std::size_t slab = 0; slab < kPinnedSlabs; ++slab)
     {
-        std::vector<void*> batch;
+        std::vector<std::byte*> batch;
         batch.reserve(kSlabSlots);
         for (std::size_t i = 0; i < kSlabSlots; ++i)
         {
@@ -814,7 +814,7 @@ static void BM_RetentionAttack(benchmark::State& state)
         }
     }
     const memory_stats_t baseline = root.stats();
-    std::vector<void*> neighbours;
+    std::vector<std::byte*> neighbours;
     neighbours.reserve(kNeighbours);
 
     for (auto _ : state)
@@ -824,7 +824,7 @@ static void BM_RetentionAttack(benchmark::State& state)
         {
             neighbours.push_back(must(reg.allocate(16, kAlign)));
         }
-        for (void* ptr : neighbours)
+        for (std::byte* ptr : neighbours)
         {
             must(reg.deallocate(ptr, 16, kAlign));
         }
@@ -883,7 +883,7 @@ static void BM_DebugInstrumentation(benchmark::State& state)
 
     for (auto _ : state)
     {
-        void* ptr = must(scope.allocate(64, kAlign));
+        std::byte* ptr = must(scope.allocate(64, kAlign));
         benchmark::DoNotOptimize(ptr);
         must(scope.deallocate(ptr, 64, kAlign));
     }
@@ -900,7 +900,7 @@ static void BM_SecretWipe(benchmark::State& state)
 
     for (auto _ : state)
     {
-        void* ptr =
+        std::byte* ptr =
             secret ? must(reg.allocate(64, kAlign, secret_t{})) : must(reg.allocate(64, kAlign));
         benchmark::DoNotOptimize(ptr);
         must(reg.deallocate(ptr, 64, kAlign));

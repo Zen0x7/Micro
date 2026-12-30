@@ -3,6 +3,7 @@
 #ifndef MICRO_MEMORY_HELPERS_HPP
 #define MICRO_MEMORY_HELPERS_HPP
 
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -32,7 +33,7 @@ concept pmr_container = !memory_rebind_copyable<T> && requires {
 
 template <class Resource>
 concept fallible_allocator = requires(Resource& res, std::size_t bytes, std::size_t alignment) {
-    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<void*, memory_error_t>>;
+    { res.allocate(bytes, alignment) } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
 };
 
 template <class Resource>
@@ -41,12 +42,12 @@ concept secret_allocator =
     requires(Resource& res, std::size_t bytes, std::size_t alignment, secret_t secret) {
         {
             res.allocate(bytes, alignment, secret)
-        } -> std::same_as<std::expected<void*, memory_error_t>>;
+        } -> std::same_as<std::expected<std::byte*, memory_error_t>>;
     };
 
 template <class Resource>
 concept fallible_deallocator =
-    requires(Resource& res, void* ptr, std::size_t bytes, std::size_t alignment) {
+    requires(Resource& res, std::byte* ptr, std::size_t bytes, std::size_t alignment) {
         {
             res.deallocate(ptr, bytes, alignment)
         } -> std::same_as<std::expected<void, memory_error_t>>;
@@ -83,12 +84,12 @@ auto aligned_slot(const Storage& storage) noexcept -> const T*
 struct allocation_guard
 {
     std::pmr::memory_resource* res;
-    void* ptr;
+    std::byte* ptr;
     std::size_t bytes;
     std::size_t alignment;
     bool armed = true;
 
-    allocation_guard(std::pmr::memory_resource* res_ptr, void* ptr_val, std::size_t bytes_val,
+    allocation_guard(std::pmr::memory_resource* res_ptr, std::byte* ptr_val, std::size_t bytes_val,
                      std::size_t alignment_val) noexcept;
     allocation_guard(const allocation_guard&) = delete;
     auto operator=(const allocation_guard&) -> allocation_guard& = delete;
@@ -100,7 +101,7 @@ struct allocation_guard
 
 template <secret_allocator Resource>
 auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool secret) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     return secret ? res.allocate(bytes, alignment, secret_t{}) : res.allocate(bytes, alignment);
 }
@@ -108,23 +109,23 @@ auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool 
 template <fallible_allocator Resource>
     requires(!secret_allocator<Resource>)
 auto try_allocate(Resource& res, std::size_t bytes, std::size_t alignment, bool secret) noexcept
-    -> std::expected<void*, memory_error_t>
+    -> std::expected<std::byte*, memory_error_t>
 {
     (void)secret;
     return res.allocate(bytes, alignment);
 }
 
 auto try_allocate(std::pmr::memory_resource& res, std::size_t bytes, std::size_t alignment,
-                  bool secret) noexcept -> std::expected<void*, memory_error_t>;
+                  bool secret) noexcept -> std::expected<std::byte*, memory_error_t>;
 
 template <fallible_deallocator Resource>
-auto try_deallocate(Resource& res, void* ptr, std::size_t bytes, std::size_t alignment) noexcept
-    -> std::expected<void, memory_error_t>
+auto try_deallocate(Resource& res, std::byte* ptr, std::size_t bytes,
+                    std::size_t alignment) noexcept -> std::expected<void, memory_error_t>
 {
     return res.deallocate(ptr, bytes, alignment);
 }
 
-auto try_deallocate(std::pmr::memory_resource& res, void* ptr, std::size_t bytes,
+auto try_deallocate(std::pmr::memory_resource& res, std::byte* ptr, std::size_t bytes,
                     std::size_t alignment) noexcept -> std::expected<void, memory_error_t>;
 
 } // namespace detail
@@ -135,12 +136,28 @@ class resource_deleter
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     resource_deleter(std::pmr::memory_resource& res, std::size_t bytes,
                      std::size_t alignment) noexcept;
-    auto operator()(void* ptr) const noexcept -> void;
+
+    template <class P> auto operator()(P* ptr) const noexcept -> void;
 
   private:
     std::pmr::memory_resource* res_;
-    std::size_t bytes_, alignment_;
+    std::size_t bytes_;
+    std::size_t alignment_;
 };
+
+template <class P> auto resource_deleter::operator()(P* ptr) const noexcept -> void
+{
+    if (ptr == nullptr || res_ == nullptr)
+    {
+        return;
+    }
+    const auto result =
+        detail::try_deallocate(*res_, std::bit_cast<std::byte*>(ptr), bytes_, alignment_);
+    if (!result.has_value())
+    {
+        std::abort();
+    }
+}
 
 template <memory_rebind_copyable T>
 auto copy_into(std::pmr::memory_resource& dst, const T& src) noexcept
@@ -169,7 +186,7 @@ auto allocate_unique_impl(Resource& res,
         return std::unexpected(result.error());
     }
     allocation_guard guard(&res, *result, sizeof(T), alignof(T));
-    T* obj = std::construct_at(static_cast<T*>(*result), std::forward<Args>(args)...);
+    T* obj = std::construct_at(std::bit_cast<T*>(*result), std::forward<Args>(args)...);
     guard.release();
     return std::unique_ptr<T, resource_deleter>(obj, resource_deleter(res, sizeof(T), alignof(T)));
 }
@@ -226,7 +243,7 @@ template <> class spsc_chunk_queue_t<lock_free_t>
     spsc_chunk_queue_t(spsc_chunk_queue_t&&) = delete;
     auto operator=(spsc_chunk_queue_t&&) -> spsc_chunk_queue_t& = delete;
 
-    auto push(segment_t chunk) noexcept -> std::expected<void, memory_error_t>;
+    auto push(const segment_t& chunk) noexcept -> std::expected<void, memory_error_t>;
     auto pop() noexcept -> std::expected<segment_t, memory_error_t>;
     [[nodiscard]] auto empty() const noexcept -> bool;
 

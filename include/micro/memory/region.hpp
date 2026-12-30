@@ -41,11 +41,13 @@ template <class Policy = thread_safe_t> class region_t : public detail::pmr_reso
     [[nodiscard]] auto debug_counters() const noexcept -> detail::core_debug_counters_t;
 #endif
 
+    using std::pmr::memory_resource::allocate;
+    using std::pmr::memory_resource::deallocate;
     auto allocate(std::size_t bytes, std::size_t alignment) noexcept
-        -> std::expected<void*, memory_error_t>;
+        -> std::expected<std::byte*, memory_error_t>;
     auto allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
-        -> std::expected<void*, memory_error_t>;
-    auto deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+        -> std::expected<std::byte*, memory_error_t>;
+    auto deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void, memory_error_t>;
 
   private:
@@ -56,7 +58,7 @@ template <class Policy = thread_safe_t> class region_t : public detail::pmr_reso
                       budget_t budget) noexcept;
 
     alignas(std::max_align_t) detail::region_storage<Policy> storage_;
-    detail::lifecycle_guard_t lifecycle_;
+    detail::scoped_lifecycle_guard_t<region_t> lifecycle_;
 };
 
 } // namespace micro::memory

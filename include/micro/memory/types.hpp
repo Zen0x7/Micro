@@ -73,8 +73,9 @@ enum class memory_error_t : std::uint8_t
 
 struct segment_t
 {
-    void* data;
-    std::size_t bytes, alignment;
+    std::byte* data;
+    std::size_t bytes;
+    std::size_t alignment;
     segment_origin_t origin;
     void (*release)(segment_t&) noexcept;
 };
@@ -104,10 +105,16 @@ struct memory_config_t
 
 struct memory_stats_t
 {
-    std::size_t bytes_in_use, bytes_cached, bytes_mmap;
+    std::size_t bytes_in_use;
+    std::size_t bytes_cached;
+    std::size_t bytes_mmap;
     std::size_t heap_bytes;
     std::size_t total_resident;
-    std::size_t peak_resident, chunks, slabs, allocations, deallocations;
+    std::size_t peak_resident;
+    std::size_t chunks;
+    std::size_t slabs;
+    std::size_t allocations;
+    std::size_t deallocations;
     std::array<char, kRegionNameBytes> region_name;
     std::size_t scope_depth;
 };

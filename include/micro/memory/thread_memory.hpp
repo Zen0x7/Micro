@@ -36,11 +36,12 @@ template <class Policy = single_thread_t> class thread_memory_t : public detail:
 #endif
 
     using std::pmr::memory_resource::allocate;
+    using std::pmr::memory_resource::deallocate;
     auto allocate(std::size_t bytes, std::size_t alignment) noexcept
-        -> std::expected<void*, memory_error_t>;
+        -> std::expected<std::byte*, memory_error_t>;
     auto allocate(std::size_t bytes, std::size_t alignment, secret_t secret) noexcept
-        -> std::expected<void*, memory_error_t>;
-    auto deallocate(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+        -> std::expected<std::byte*, memory_error_t>;
+    auto deallocate(std::byte* ptr, std::size_t bytes, std::size_t alignment) noexcept
         -> std::expected<void, memory_error_t>;
 
   private:
@@ -50,7 +51,7 @@ template <class Policy = single_thread_t> class thread_memory_t : public detail:
     template <class RegionPolicy> explicit thread_memory_t(region_t<RegionPolicy>& region) noexcept;
 
     alignas(std::max_align_t) detail::thread_memory_storage<Policy> storage_;
-    detail::lifecycle_guard_t lifecycle_;
+    detail::scoped_lifecycle_guard_t<thread_memory_t> lifecycle_;
 };
 
 } // namespace micro::memory
