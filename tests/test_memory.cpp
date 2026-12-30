@@ -25,10 +25,12 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -1848,6 +1850,813 @@ TEST(ModelCheckedInvariants, BoundaryMatrix)
             EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
         }
     }
+}
+
+namespace
+{
+
+std::size_t g_spsc_counted_releases = 0;
+
+auto spsc_counted_release(segment_t& seg) noexcept -> void
+{
+    ++g_spsc_counted_releases;
+    seg.data = nullptr;
+}
+
+std::size_t g_invalid_cfg_expected_budget = 0;
+
+auto invalid_cfg_probe(std::size_t want, std::size_t alignment, std::size_t budget_left) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    constexpr char kOk[] = "invalid-cfg-probe-ok\n";
+    constexpr char kBad[] = "invalid-cfg-probe-bad\n";
+    const bool ok = want == 0 && alignment == 0 && budget_left == g_invalid_cfg_expected_budget;
+    (void)::write(STDERR_FILENO, ok ? kOk : kBad, ok ? sizeof(kOk) - 1 : sizeof(kBad) - 1);
+    std::_Exit(ok ? 0 : 3);
+}
+
+std::size_t g_null_data_calls = 0;
+std::size_t g_null_data_releases = 0;
+
+auto null_data_release(segment_t& seg) noexcept -> void
+{
+    ++g_null_data_releases;
+    seg.data = nullptr;
+}
+
+auto null_data_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    ++g_null_data_calls;
+    return segment_t{nullptr, 0, 0, segment_origin_t::handler_supplied, &null_data_release};
+}
+
+std::size_t g_probe_headroom = 0;
+
+auto headroom_handler(std::size_t, std::size_t, std::size_t budget_left) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    g_probe_headroom = budget_left;
+    return std::unexpected(memory_error_t::exhausted);
+}
+
+alignas(65536) std::array<std::byte, 4096> g_static_handler_bytes{};
+bool g_no_release_enabled = false;
+
+auto misaligned_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_static_handler_bytes.data() + 1, 64, 1, segment_origin_t::handler_supplied,
+                     &spsc_noop_release};
+}
+
+auto no_release_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    if (!g_no_release_enabled)
+    {
+        return std::unexpected(memory_error_t::exhausted);
+    }
+    return segment_t{g_static_handler_bytes.data(), g_static_handler_bytes.size(), 65536,
+                     segment_origin_t::handler_supplied, nullptr};
+}
+
+struct counted_object_t
+{
+    static inline std::size_t destructions = 0;
+    int value;
+
+    explicit counted_object_t(int v) noexcept : value(v)
+    {
+    }
+
+    ~counted_object_t()
+    {
+        ++destructions;
+    }
+};
+
+struct throwing_object_t
+{
+    explicit throwing_object_t(int)
+    {
+        throw std::runtime_error("construction failed");
+    }
+};
+
+class failing_pmr_resource_t : public std::pmr::memory_resource
+{
+  public:
+    auto try_allocate(std::size_t, std::size_t) noexcept
+        -> std::expected<std::byte*, memory_error_t>
+    {
+        return std::unexpected(memory_error_t::exhausted);
+    }
+
+    auto try_deallocate(std::byte*, std::size_t, std::size_t) noexcept
+        -> std::expected<void, memory_error_t>
+    {
+        return {};
+    }
+
+  private:
+    auto do_allocate(std::size_t, std::size_t) -> void* override
+    {
+        return nullptr;
+    }
+
+    auto do_deallocate(void*, std::size_t, std::size_t) -> void override
+    {
+    }
+
+    [[nodiscard]] auto do_is_equal(const std::pmr::memory_resource& other) const noexcept
+        -> bool override
+    {
+        return this == &other;
+    }
+};
+
+struct rebindable_vector_t
+{
+    std::pmr::vector<int> values;
+
+    explicit rebindable_vector_t(std::pmr::memory_resource& res) noexcept : values(&res)
+    {
+    }
+
+    [[nodiscard]] auto rebind_copy(std::pmr::memory_resource& dst) const
+        -> std::expected<rebindable_vector_t, memory_error_t>
+    {
+        try
+        {
+            rebindable_vector_t out(dst);
+            out.values = values;
+            return out;
+        }
+        catch (...)
+        {
+            return std::unexpected(memory_error_t::exhausted);
+        }
+    }
+};
+
+} // namespace
+
+TEST(HelpersInvariants, PmrAdaptersAndAllocationHelpers)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    std::pmr::memory_resource& res = root;
+    std::pmr::polymorphic_allocator<int> alloc(&res);
+    EXPECT_TRUE(alloc == alloc);
+
+    {
+        std::pmr::vector<int> vec(alloc);
+        for (int i = 0; i < 64; ++i)
+        {
+            vec.push_back(i);
+        }
+        const auto copied = copy_into(res, vec);
+        ASSERT_TRUE(copied.has_value());
+        EXPECT_EQ(*copied, vec);
+        EXPECT_TRUE(copied->get_allocator() == alloc);
+
+        rebindable_vector_t src(res);
+        src.values.push_back(7);
+        src.values.push_back(11);
+        const auto rebound = copy_into(res, src);
+        ASSERT_TRUE(rebound.has_value());
+        ASSERT_EQ(rebound->values.size(), 2u);
+        EXPECT_EQ(rebound->values[0], 7);
+        EXPECT_EQ(rebound->values[1], 11);
+    }
+
+    counted_object_t::destructions = 0;
+    auto pmr_plain = allocate_unique<counted_object_t>(res, 11);
+    auto pmr_secret = allocate_unique<counted_object_t>(res, secret_t{}, 22);
+    auto fallible_plain = allocate_unique<counted_object_t>(root, 33);
+    auto fallible_secret = allocate_unique<counted_object_t>(root, secret_t{}, 44);
+    ASSERT_TRUE(pmr_plain.has_value());
+    ASSERT_TRUE(pmr_secret.has_value());
+    ASSERT_TRUE(fallible_plain.has_value());
+    ASSERT_TRUE(fallible_secret.has_value());
+    EXPECT_EQ((*pmr_plain)->value, 11);
+    EXPECT_EQ((*pmr_secret)->value, 22);
+    EXPECT_EQ((*fallible_plain)->value, 33);
+    EXPECT_EQ((*fallible_secret)->value, 44);
+    EXPECT_EQ(counted_object_t::destructions, 0u);
+
+    const resource_deleter deleter(res, sizeof(int), alignof(int));
+    deleter(static_cast<int*>(nullptr));
+    std::unique_ptr<int, resource_deleter> empty(nullptr, deleter);
+    EXPECT_EQ(empty.get(), nullptr);
+
+    failing_pmr_resource_t failing;
+    const auto failed = allocate_unique<int>(failing, 7);
+    expect_error(failed, memory_error_t::exhausted);
+    EXPECT_THROW((void)allocate_unique<throwing_object_t>(res, 1), std::runtime_error);
+
+    (*pmr_plain).reset();
+    (*pmr_secret).reset();
+    (*fallible_plain).reset();
+    (*fallible_secret).reset();
+    EXPECT_EQ(counted_object_t::destructions, 4u);
+    expect_reconciled(root);
+}
+
+TEST(HelpersInvariants, SpscQueueBoundaryAndDestructorRelease)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    std::array<std::array<std::byte, 16>, 20> payloads{};
+    g_spsc_counted_releases = 0;
+    {
+        spsc_chunk_queue_t<lock_free_t> queue(root);
+        EXPECT_TRUE(queue.empty());
+        expect_error(queue.pop(), memory_error_t::exhausted);
+
+        for (std::size_t i = 0; i < 16; ++i)
+        {
+            const segment_t chunk{payloads[i].data(), sizeof(std::byte) * 16, 1,
+                                  segment_origin_t::root_chunk, &spsc_counted_release};
+            ASSERT_TRUE(queue.push(chunk).has_value());
+        }
+        EXPECT_FALSE(queue.empty());
+        const segment_t overflow{payloads[16].data(), sizeof(std::byte) * 16, 1,
+                                 segment_origin_t::root_chunk, &spsc_counted_release};
+        expect_error(queue.push(overflow), memory_error_t::exhausted);
+
+        for (std::size_t i = 0; i < 16; ++i)
+        {
+            const auto popped = queue.pop();
+            ASSERT_TRUE(popped.has_value());
+            EXPECT_EQ(popped->data, payloads[i].data());
+        }
+        EXPECT_TRUE(queue.empty());
+        expect_error(queue.pop(), memory_error_t::exhausted);
+        ASSERT_TRUE(queue.push(overflow).has_value());
+        const auto last = queue.pop();
+        ASSERT_TRUE(last.has_value());
+        EXPECT_EQ(last->data, payloads[16].data());
+        EXPECT_EQ(g_spsc_counted_releases, 0u);
+
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            const segment_t pending{payloads[i].data(), sizeof(std::byte) * 16, 1,
+                                    segment_origin_t::root_chunk, &spsc_counted_release};
+            ASSERT_TRUE(queue.push(pending).has_value());
+        }
+    }
+    EXPECT_EQ(g_spsc_counted_releases, 3u);
+    expect_reconciled(root);
+}
+
+TEST(ConfigInvariants, InvalidConfigNotifiesExhaustionHandler)
+{
+    auto bad_config = []() noexcept -> memory_config_t
+    {
+        memory_config_t cfg = small_config();
+        cfg.max_rss_bytes = 64 << 10;
+        cfg.on_exhausted = &invalid_cfg_probe;
+        return cfg;
+    };
+
+    const std::array<memory_config_t, 6> bad_configs = [&]()
+    {
+        std::array<memory_config_t, 6> out{};
+        out[0] = bad_config();
+        out[0].chunk_bytes = 0;
+        out[1] = bad_config();
+        out[1].chunk_bytes = 32 << 10;
+        out[2] = bad_config();
+        out[2].small_threshold = 0;
+        out[3] = bad_config();
+        out[3].slabs_per_class = 0;
+        constexpr std::array<std::size_t, 2> kBadClasses{24, 48};
+        out[4] = bad_config();
+        out[4].size_classes = kBadClasses;
+        constexpr std::array<std::size_t, 2> kNonDoublingClasses{16, 64};
+        out[5] = bad_config();
+        out[5].size_classes = kNonDoublingClasses;
+        return out;
+    }();
+
+    for (const auto& cfg : bad_configs)
+    {
+        g_invalid_cfg_expected_budget = cfg.max_rss_bytes;
+        EXPECT_EXIT(
+            {
+                process_memory_t<thread_safe_t> root(cfg);
+                (void)root.stats();
+            },
+            ::testing::ExitedWithCode(0), "invalid-cfg-probe-ok");
+    }
+
+    // Valid config whose root + sync metadata exceeds max_rss_bytes.
+    memory_config_t tight = bad_config();
+    tight.chunk_bytes = 4096;
+    tight.large_pool_max = 4096;
+    tight.medium_threshold = 2048;
+    tight.small_threshold = 512;
+    tight.max_rss_bytes = 4096;
+    g_invalid_cfg_expected_budget = tight.max_rss_bytes;
+    EXPECT_EXIT(
+        {
+            process_memory_t<thread_safe_t> root(tight);
+            (void)root.stats();
+        },
+        ::testing::ExitedWithCode(0), "invalid-cfg-probe-ok");
+
+    // Default handler is consulted before abort on invalid config.
+    memory_config_t default_handler_cfg = bad_config();
+    default_handler_cfg.chunk_bytes = 0;
+    default_handler_cfg.on_exhausted = nullptr;
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(default_handler_cfg);
+            (void)root.stats();
+        },
+        ".*");
+}
+
+TEST(PolicyInvariants, LockFreeRootWithManyRegionsAndChildren)
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 16 << 20;
+    process_memory_t<lock_free_t> root(cfg);
+    std::vector<region_t<lock_free_t>*> regions;
+    for (std::size_t i = 0; i < 40; ++i)
+    {
+        auto& r = root.region("region", budget_t{1 << 20});
+        EXPECT_STREQ(r.name(), "region");
+        EXPECT_EQ(r.budget().bytes, 1u << 20);
+        regions.push_back(&r);
+    }
+
+    for (std::size_t i = 0; i < regions.size(); ++i)
+    {
+        {
+            auto mem = regions[i]->thread<single_thread_t>();
+            auto scope = mem.scope(budget_t{64 << 10});
+            const auto a = regions[i]->try_allocate(64, 16);
+            const auto b = try_alloc(scope, 128, 16);
+            const auto s = scope.try_allocate(64, 16, secret_t{});
+            ASSERT_TRUE(a.has_value());
+            ASSERT_TRUE(b.has_value());
+            ASSERT_TRUE(s.has_value());
+            fill_pattern(*a, 64, std::byte{0x33});
+            EXPECT_TRUE(regions[i]->try_deallocate(*a, 64, 16).has_value());
+            EXPECT_TRUE(scope.try_deallocate(*b, 128, 16).has_value());
+            EXPECT_TRUE(scope.try_deallocate(*s, 64, 16).has_value());
+            EXPECT_TRUE(scope.reset().has_value());
+
+            std::pmr::polymorphic_allocator<std::byte> alloc(regions[i]);
+            std::pmr::vector<std::byte> vec(alloc);
+            vec.resize(32);
+        }
+        EXPECT_EQ(regions[i]->stats().bytes_in_use, 0u);
+    }
+
+    // Churn child handles to exercise id-map tombstones and hash collisions.
+    for (std::size_t i = 0; i < 64; ++i)
+    {
+        auto mem = regions[i % regions.size()]->thread<single_thread_t>();
+        const auto r = try_alloc(mem, 64, 16);
+        if (r)
+        {
+            EXPECT_TRUE(mem.try_deallocate(*r, 64, 16).has_value());
+        }
+    }
+    expect_reconciled(root);
+}
+
+TEST(SecretInvariants, SecretPathsAcrossSlabLargeHugeAndScopeReset)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{4 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{1 << 20});
+
+    // Linked secret records: allocate three, free the middle, reset the rest.
+    constexpr std::size_t kSmall = 64;
+    const auto s1 = scope.try_allocate(kSmall, 16, secret_t{});
+    const auto s2 = scope.try_allocate(kSmall, 16, secret_t{});
+    const auto s3 = scope.try_allocate(kSmall, 16, secret_t{});
+    ASSERT_TRUE(s1.has_value());
+    ASSERT_TRUE(s2.has_value());
+    ASSERT_TRUE(s3.has_value());
+    fill_pattern(*s1, kSmall, std::byte{0xA1});
+    fill_pattern(*s2, kSmall, std::byte{0xA2});
+    fill_pattern(*s3, kSmall, std::byte{0xA3});
+    EXPECT_TRUE(scope.try_deallocate(*s2, kSmall, 16).has_value());
+    for (std::size_t i = 0; i < kSmall; ++i)
+    {
+        EXPECT_EQ(static_cast<unsigned char>((*s2)[i]), 0u);
+    }
+    EXPECT_TRUE(scope.reset().has_value());
+    for (const std::byte* wiped : {*s1, *s3})
+    {
+        for (std::size_t i = 0; i < kSmall; ++i)
+        {
+            EXPECT_EQ(static_cast<unsigned char>(wiped[i]), 0u);
+        }
+    }
+    expect_reconciled(root);
+
+    // Secret large pool: wipe on release and detach.
+    constexpr std::size_t kLarge = 32 << 10;
+    const auto l1 = net.try_allocate(kLarge, 16, secret_t{});
+    const auto l2 = net.try_allocate(kLarge, 16, secret_t{});
+    ASSERT_TRUE(l1.has_value());
+    ASSERT_TRUE(l2.has_value());
+    fill_pattern(*l1, kLarge, std::byte{0xB1});
+    fill_pattern(*l2, kLarge, std::byte{0xB2});
+    EXPECT_TRUE(net.try_deallocate(*l1, kLarge, 16).has_value());
+    EXPECT_TRUE(net.try_deallocate(*l2, kLarge, 16).has_value());
+    expect_reconciled(root);
+
+    // Secret dedicated mapping.
+    constexpr std::size_t kHuge = 128 << 10;
+    const auto huge = net.try_allocate(kHuge, 8192, secret_t{});
+    ASSERT_TRUE(huge.has_value());
+    fill_pattern(*huge, kHuge, std::byte{0xC1});
+    EXPECT_TRUE(net.try_deallocate(*huge, kHuge, 8192).has_value());
+    expect_reconciled(root);
+}
+
+TEST(ScopeInvariants, OversizedBumpChunksAndErrorEdges)
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 8 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{4 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{2 << 20});
+
+    // Scope requests larger than chunk_bytes or over page alignment use a
+    // dedicated one-shot chunk attached to the scope's bump chain.
+    constexpr std::size_t kOversized = 128 << 10;
+    const auto big = try_alloc(scope, kOversized, 16);
+    ASSERT_TRUE(big.has_value());
+    expect_aligned(*big, 16);
+    fill_pattern(*big, kOversized, std::byte{0x5A});
+    const auto over_aligned = try_alloc(scope, 16 << 10, 8192);
+    ASSERT_TRUE(over_aligned.has_value());
+    expect_aligned(*over_aligned, 8192);
+    EXPECT_TRUE(scope.reset().has_value());
+    expect_reconciled(root);
+
+    // Non-secret bump allocations left live at scope destruction are released
+    // by core_unregister_impl.
+    const auto live = try_alloc(scope, 16 << 10, 16);
+    ASSERT_TRUE(live.has_value());
+    fill_pattern(*live, 16 << 10, std::byte{0x77});
+
+    expect_error(root.try_allocate(64, 0), memory_error_t::alignment_unsupported);
+    expect_error(root.try_allocate(64, 3), memory_error_t::alignment_unsupported);
+    expect_error(net.try_allocate(64, 0), memory_error_t::alignment_unsupported);
+    expect_error(root.try_deallocate(nullptr, 0, 1), memory_error_t::foreign_pointer);
+    expect_reconciled(root);
+}
+
+TEST(HandlerInvariants, RejectedSegmentsAndSideTableRelease)
+{
+    {
+        memory_config_t null_cfg = small_config();
+        null_cfg.max_rss_bytes = 256 << 10;
+        null_cfg.on_exhausted = &null_data_handler;
+        process_memory_t<thread_safe_t> null_root(null_cfg);
+        expect_error(null_root.try_allocate(1 << 20, 64), memory_error_t::exhausted);
+        EXPECT_EQ(g_null_data_calls, 1u);
+        expect_reconciled(null_root);
+    }
+    {
+        memory_config_t align_cfg = small_config();
+        align_cfg.max_rss_bytes = 256 << 10;
+        align_cfg.on_exhausted = &misaligned_handler;
+        process_memory_t<thread_safe_t> align_root(align_cfg);
+        expect_error(align_root.try_allocate(1 << 20, 64), memory_error_t::alignment_unsupported);
+        expect_reconciled(align_root);
+    }
+    {
+        memory_config_t release_cfg = small_config();
+        release_cfg.max_rss_bytes = 256 << 10;
+        release_cfg.on_exhausted = &no_release_handler;
+        g_no_release_enabled = false;
+        process_memory_t<thread_safe_t> release_root(release_cfg);
+        std::vector<std::byte*> fill;
+        while (true)
+        {
+            const auto probe = release_root.try_allocate(4096, 4096);
+            if (!probe)
+            {
+                break;
+            }
+            fill.push_back(*probe);
+        }
+        ASSERT_FALSE(fill.empty());
+        EXPECT_TRUE(release_root.try_deallocate(fill.back(), 4096, 4096).has_value());
+        fill.pop_back();
+        g_no_release_enabled = true;
+        const auto handled = release_root.try_allocate(4096, 65536);
+        ASSERT_TRUE(handled.has_value()) << "err=" << static_cast<int>(handled.error());
+        EXPECT_EQ(handled.value(), g_static_handler_bytes.data());
+        EXPECT_TRUE(release_root.try_deallocate(*handled, 4096, 65536).has_value());
+        g_no_release_enabled = false;
+        for (std::byte* p : fill)
+        {
+            EXPECT_TRUE(release_root.try_deallocate(p, 1, 4096).has_value());
+        }
+        expect_reconciled(release_root);
+    }
+}
+
+TEST(HandlerInvariants, MultipleSegmentsSecretWipeAndShutdownRelease)
+{
+    reset_handler_probe();
+    g_handler_supply_enabled = false;
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 512 << 10;
+    cfg.on_exhausted = &supplying_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{256 << 10});
+
+    constexpr std::size_t kHandlerBytes = 32 << 10;
+    constexpr std::size_t kHandlerAlignment = 65536;
+
+    auto headroom = [&]() noexcept -> std::size_t
+    {
+        g_handler_supply_enabled = false;
+        reset_handler_probe();
+        (void)net.try_allocate(1 << 20, 4096);
+        return g_handler_budget_left;
+    };
+    std::vector<std::byte*> fill;
+    while (headroom() >= 2 * kHandlerBytes + 4096)
+    {
+        auto f = net.try_allocate(1, 4096);
+        ASSERT_TRUE(f.has_value());
+        fill.push_back(*f);
+    }
+    ASSERT_GE(headroom(), 2 * kHandlerBytes);
+    ASSERT_LT(headroom(), 2 * kHandlerBytes + 4096);
+
+    g_handler_supply_enabled = true;
+    reset_handler_probe();
+    const auto first = scope.try_allocate(kHandlerBytes, kHandlerAlignment, secret_t{});
+    ASSERT_TRUE(first.has_value())
+        << "err=" << static_cast<int>(first.error()) << " headroom=" << headroom();
+    expect_aligned(*first, kHandlerAlignment);
+    fill_pattern(*first, 64, std::byte{0xD1});
+    EXPECT_GE(root.stats().heap_bytes, kHandlerBytes);
+
+    const auto second = net.try_allocate(kHandlerBytes, kHandlerAlignment);
+    ASSERT_TRUE(second.has_value()) << "err=" << static_cast<int>(second.error());
+    expect_aligned(*second, kHandlerAlignment);
+    EXPECT_GE(root.stats().heap_bytes, 2 * kHandlerBytes);
+
+    // Third segment exceeds the remaining ceiling and is rejected.
+    expect_error(net.try_allocate(kHandlerBytes, kHandlerAlignment), memory_error_t::exhausted);
+
+    const std::size_t releases_before = g_handler_releases;
+    EXPECT_TRUE(scope.try_deallocate(*first, kHandlerBytes, kHandlerAlignment).has_value());
+    EXPECT_EQ(g_handler_releases, releases_before + 1u);
+
+    // Secret handler segment released by scope reset.
+    const auto third = scope.try_allocate(kHandlerBytes, kHandlerAlignment, secret_t{});
+    ASSERT_TRUE(third.has_value()) << "err=" << static_cast<int>(third.error());
+    fill_pattern(*third, 64, std::byte{0xD3});
+    EXPECT_TRUE(scope.reset().has_value());
+    EXPECT_EQ(g_handler_releases, releases_before + 2u);
+
+    // Second (non-secret) handler segment stays live until root shutdown.
+    EXPECT_LE(root.stats().total_resident, cfg.max_rss_bytes);
+    expect_reconciled(root);
+}
+
+TEST(RecoveryInvariants, CachedChunkAndRecordSlotReuse)
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 2 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+
+    // Large-pool bucket growth and cached chunk reuse across cycles.
+    std::vector<std::byte*> live;
+    constexpr std::array<std::size_t, 8> kSizes{17 << 10, 20 << 10, 24 << 10, 28 << 10,
+                                                32 << 10, 36 << 10, 40 << 10, 44 << 10};
+    for (const std::size_t size : kSizes)
+    {
+        const auto r = net.try_allocate(size, 64);
+        ASSERT_TRUE(r.has_value());
+        live.push_back(*r);
+    }
+    for (std::size_t i = 0; i < live.size(); ++i)
+    {
+        EXPECT_TRUE(net.try_deallocate(live[i], kSizes[i], 64).has_value());
+    }
+    expect_reconciled(root);
+
+    // Reusing a record slot after deallocation replaces the stale dead record.
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        const auto a = net.try_allocate(4096, 64);
+        ASSERT_TRUE(a.has_value());
+        EXPECT_TRUE(net.try_deallocate(*a, 4096, 64).has_value());
+    }
+    expect_reconciled(root);
+}
+
+TEST(RecoveryInvariants, ChunkDetachAndCachedChunkReuse)
+{
+    memory_config_t cfg = small_config();
+    cfg.slabs_per_class = 16; // 4096-byte class fills one slab of one 64 KiB chunk
+    cfg.thread_cache_cap = 1;
+    cfg.max_rss_bytes = 1 << 20;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+    constexpr std::size_t kSlot = 4096;
+    constexpr std::size_t kCount = 16;
+
+    std::array<std::byte*, kCount> plain{};
+    for (auto& p : plain)
+    {
+        const auto r = net.try_allocate(kSlot, 16);
+        ASSERT_TRUE(r.has_value());
+        p = *r;
+    }
+    for (auto* p : plain)
+    {
+        EXPECT_TRUE(net.try_deallocate(p, kSlot, 16).has_value());
+    }
+    expect_reconciled(root);
+
+    const auto reuse = net.try_allocate(kSlot, 16);
+    ASSERT_TRUE(reuse.has_value());
+    EXPECT_TRUE(net.try_deallocate(*reuse, kSlot, 16).has_value());
+    expect_reconciled(root);
+
+    std::array<std::byte*, kCount> secret{};
+    for (auto& p : secret)
+    {
+        const auto r = net.try_allocate(kSlot, 16, secret_t{});
+        ASSERT_TRUE(r.has_value());
+        p = *r;
+    }
+    for (auto* p : secret)
+    {
+        EXPECT_TRUE(net.try_deallocate(p, kSlot, 16).has_value());
+    }
+    expect_reconciled(root);
+}
+
+TEST(HandlerInvariants, HandlerSegmentExceedingScopeBudgetIsRejected)
+{
+    constexpr std::size_t kSegmentBytes = 64 << 10;
+    constexpr std::size_t kSegmentAlignment = 4096;
+    alignas(kSegmentAlignment) static std::array<std::byte, kSegmentBytes> segment_bytes{};
+
+    auto supplying_big_segment =
+        [](std::size_t, std::size_t,
+           std::size_t) noexcept -> std::expected<segment_t, memory_error_t>
+    {
+        return segment_t{segment_bytes.data(), segment_bytes.size(), kSegmentAlignment,
+                         segment_origin_t::handler_supplied, &spsc_noop_release};
+    };
+    memory_config_t cfg = small_config();
+    cfg.small_threshold = 1024;
+    cfg.medium_threshold = 4096;
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = supplying_big_segment;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto mem = root.region("network", budget_t{0}).thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{16 << 10});
+
+    std::vector<std::byte*> fill;
+    for (;;)
+    {
+        const auto r = root.try_allocate(4096, 4096);
+        if (!r)
+        {
+            break;
+        }
+        fill.push_back(*r);
+    }
+    expect_error(scope.try_allocate(8192, 16, secret_t{}), memory_error_t::out_of_scope_budget);
+    for (std::byte* p : fill)
+    {
+        EXPECT_TRUE(root.try_deallocate(p, 4096, 4096).has_value());
+    }
+    expect_reconciled(root);
+}
+
+TEST(LifetimeInvariants, PublicConstructorsAndExplicitCleanup)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    {
+        scoped_memory_t<single_thread_t> direct(mem);
+        const auto r = direct.try_allocate(64, 16, secret_t{});
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(direct.try_deallocate(*r, 64, 16).has_value());
+        direct.cleanup_resources();
+    }
+    const auto ts = mem.try_allocate(64, 16, secret_t{});
+    ASSERT_TRUE(ts.has_value());
+    EXPECT_TRUE(mem.try_deallocate(*ts, 64, 16).has_value());
+    mem.cleanup_resources();
+    expect_reconciled(root);
+}
+
+TEST(LifetimeInvariants, SecretRecordScopeViolation)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto parent = mem.scope(budget_t{64 << 10});
+    const auto secret = parent.try_allocate(64, 16, secret_t{});
+    ASSERT_TRUE(secret.has_value());
+    {
+        scoped_memory_t<single_thread_t> child(parent);
+        expect_error(child.try_deallocate(*secret, 64, 16), memory_error_t::scope_violation);
+    }
+    EXPECT_TRUE(parent.try_deallocate(*secret, 64, 16).has_value());
+    expect_reconciled(root);
+}
+
+TEST(RecoveryInvariants, ClampedChunkGrowthAndBumpCacheEviction)
+{
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 256 << 10;
+    cfg.on_exhausted = &headroom_handler;
+    process_memory_t<thread_safe_t> root(cfg);
+    auto& net = root.region("network", budget_t{0});
+
+    auto probe = [&]() noexcept -> std::size_t
+    {
+        (void)root.try_allocate(1 << 20, 4096);
+        return g_probe_headroom;
+    };
+    std::vector<std::byte*> fill;
+    auto fill_until = [&](std::size_t limit) -> void
+    {
+        while (probe() >= limit)
+        {
+            const auto r = root.try_allocate(4096, 4096);
+            ASSERT_TRUE(r.has_value());
+            fill.push_back(*r);
+        }
+    };
+    auto release_fill = [&]() noexcept -> void
+    {
+        ASSERT_FALSE(fill.empty());
+        EXPECT_TRUE(root.try_deallocate(fill.back(), 4096, 4096).has_value());
+        fill.pop_back();
+    };
+
+    // Headroom below the hot-cache chunk size forces clamped small chunks.
+    fill_until(8192);
+    ASSERT_LT(probe(), 8192u);
+    ASSERT_GE(probe(), 4096u);
+    {
+        auto mem = net.thread<single_thread_t>();
+        const auto a = try_alloc(mem, 128, 16);
+        ASSERT_TRUE(a.has_value());
+        EXPECT_TRUE(mem.try_deallocate(*a, 128, 16).has_value());
+        // The cached clamped chunk is reused by the next slab request.
+        const auto b = try_alloc(mem, 128, 16);
+        ASSERT_TRUE(b.has_value());
+        EXPECT_TRUE(mem.try_deallocate(*b, 128, 16).has_value());
+    }
+    while (probe() < 12288)
+    {
+        release_fill();
+    }
+    ASSERT_LT(probe(), 16384u) << "headroom before hot checkout";
+    // Headroom now admits a clamped hot cache chunk, cached on thread exit.
+    {
+        auto mem = net.thread<single_thread_t>();
+        const auto r = try_alloc(mem, 64, 16);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(mem.try_deallocate(*r, 64, 16).has_value());
+    }
+    while (probe() < 24576)
+    {
+        release_fill();
+    }
+    {
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{64 << 10});
+        const auto bump = try_alloc(scope, 16 << 10, 16);
+        ASSERT_TRUE(bump.has_value()) << "err=" << static_cast<int>(bump.error());
+        fill_pattern(*bump, 16 << 10, std::byte{0x9A});
+    }
+    for (std::byte* p : fill)
+    {
+        EXPECT_TRUE(root.try_deallocate(p, 4096, 4096).has_value());
+    }
+    expect_reconciled(root);
 }
 
 } // namespace micro::memory::invariants
