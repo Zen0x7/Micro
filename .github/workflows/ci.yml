@@ -230,7 +230,9 @@ jobs:
           genhtml coverage.info --output-directory coverage-html
           gcovr --root . --object-directory build --sonarqube coverage.xml \
             --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
-            --exclude '_deps/.*' --exclude 'tests/.*' --exclude 'benchmarks/.*'
+            --gcov-ignore-errors no_working_dir_found,source_not_found \
+            --exclude '_deps/.*' --exclude 'CMakeFiles/.*' \
+            --exclude 'tests/.*' --exclude 'benchmarks/.*'
       - name: upload Sonar coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
