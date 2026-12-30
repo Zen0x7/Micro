@@ -3316,4 +3316,1319 @@ TEST(FaultInjectionInvariants, SideTableFatalOnMmapFailure)
         "side-table mmap failure: resource registration");
 }
 
+namespace
+{
+
+auto count_root_init_mmaps() noexcept -> std::size_t
+{
+    const memory_config_t cfg = small_config();
+    for (std::size_t k = 0; k < 128; ++k)
+    {
+        detail::core_handle_t handle{};
+        {
+            const fault_guard_t guard(k);
+            if (detail::core_init_checked<thread_safe_t>(handle, cfg, &handle, std::string_view{},
+                                                         0, detail::core_owner_kind_t::root,
+                                                         nullptr)
+                    .has_value())
+            {
+                detail::core_shutdown(handle);
+                return k;
+            }
+        }
+    }
+    return 0;
+}
+
+auto count_child_init_mmaps(detail::core_owner_kind_t kind, std::size_t budget = 0) noexcept
+    -> std::size_t
+{
+    detail_root_guard_t root(small_config());
+    const memory_config_t cfg = small_config();
+    for (std::size_t k = 0; k < 64; ++k)
+    {
+        detail::core_handle_t child{};
+        const bool ok = [&]() noexcept -> bool
+        {
+            const fault_guard_t guard(k);
+            return detail::core_init_checked<thread_safe_t>(child, cfg, &child, "child", budget,
+                                                            kind, &root.handle)
+                .has_value();
+        }();
+        if (ok)
+        {
+            detail::core_unregister(child);
+            return k;
+        }
+    }
+    return 0;
+}
+
+template <class Fn> auto fault_sweep(std::size_t max_k, Fn&& fn) -> void
+{
+    for (std::size_t k = 0; k <= max_k; ++k)
+    {
+        SCOPED_TRACE(k);
+        fn(k);
+    }
+}
+
+} // namespace
+
+TEST(FaultInjectionInvariants, RootInitMmapSweepCoversAllAbortPoints)
+{
+    const std::size_t success_at = count_root_init_mmaps();
+    ASSERT_GT(success_at, 10u);
+    for (std::size_t k = 0; k < success_at; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                const fault_guard_t guard(k);
+                process_memory_t<thread_safe_t> root(small_config());
+                (void)root.stats();
+            },
+            ".*");
+    }
+    {
+        const fault_guard_t guard(success_at);
+        process_memory_t<thread_safe_t> root(small_config());
+        expect_reconciled(root);
+    }
+}
+
+TEST(FaultInjectionInvariants, ChildConstructionMmapSweepCoversAllAbortPoints)
+{
+    const std::size_t region_child = count_child_init_mmaps(detail::core_owner_kind_t::region);
+    const std::size_t thread_child = count_child_init_mmaps(detail::core_owner_kind_t::thread);
+    const std::size_t scope_child = count_child_init_mmaps(detail::core_owner_kind_t::scope);
+
+    // region() needs one mmap for its block plus child_init mmaps.
+    for (std::size_t k = 0; k <= region_child; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                const fault_guard_t guard(k);
+                (void)root.region("network", budget_t{1 << 20});
+            },
+            ".*");
+    }
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        const fault_guard_t guard(region_child + 1u);
+        (void)root.region("network", budget_t{1 << 20});
+        expect_reconciled(root);
+    }
+    for (std::size_t k = 0; k < thread_child; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                auto& net = root.region("network", budget_t{1 << 20});
+                const fault_guard_t guard(k);
+                (void)net.thread<single_thread_t>();
+            },
+            ".*");
+    }
+    for (std::size_t k = 0; k < scope_child; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                auto& net = root.region("network", budget_t{1 << 20});
+                auto mem = net.thread<single_thread_t>();
+                const fault_guard_t guard(k);
+                (void)mem.scope(budget_t{1 << 20});
+            },
+            ".*");
+    }
+}
+
+TEST(FaultInjectionInvariants, PublicAllocationEntryPointsSweepMmapFailures)
+{
+    constexpr std::size_t kMaxFault = 64;
+    auto run = [](auto&& op)
+    {
+        for (std::size_t k = 0; k <= kMaxFault; ++k)
+        {
+            SCOPED_TRACE(k);
+            process_memory_t<thread_safe_t> root(small_config());
+            const memory_stats_t before = root.stats();
+            std::expected<std::byte*, memory_error_t> r =
+                std::unexpected(memory_error_t::exhausted);
+            {
+                const fault_guard_t guard(k);
+                r = op(root);
+            }
+            expect_reconciled(root);
+            if (r.has_value())
+            {
+                EXPECT_LE(root.stats().total_resident, before.total_resident + (256 << 10));
+            }
+            else
+            {
+                EXPECT_TRUE(is_budget_error(r.error()));
+                EXPECT_EQ(root.stats().bytes_in_use, before.bytes_in_use);
+                const auto retry = op(root);
+                ASSERT_TRUE(retry.has_value())
+                    << "err=" << static_cast<int>(retry.error()) << " at fault=" << k;
+                expect_reconciled(root);
+                EXPECT_TRUE(root.try_deallocate(*retry, 64, 16).has_value() ||
+                            root.try_deallocate(*retry, 4096, 4096).has_value() ||
+                            root.try_deallocate(*retry, 65536, 65536).has_value());
+                expect_reconciled(root);
+            }
+        }
+    };
+
+    run([](process_memory_t<thread_safe_t>& root) { return root.try_allocate(64, 16); });
+    run([](process_memory_t<thread_safe_t>& root) { return root.try_allocate(8192, 16); });
+    run([](process_memory_t<thread_safe_t>& root) { return root.try_allocate(20 << 10, 4096); });
+    run([](process_memory_t<thread_safe_t>& root) { return root.try_allocate(256 << 10, 4096); });
+    run([](process_memory_t<thread_safe_t>& root) { return root.try_allocate(4096, 65536); });
+    run([](process_memory_t<thread_safe_t>& root)
+        { return root.try_allocate(64, 16, secret_t{}); });
+    run([](process_memory_t<thread_safe_t>& root)
+        { return root.try_allocate(128 << 10, 4096, secret_t{}); });
+    run([](process_memory_t<thread_safe_t>& root)
+        { return detail::try_allocate(root, 64, 16, false); });
+    run([](process_memory_t<thread_safe_t>& root)
+        { return detail::try_allocate(root, 64, 16, true); });
+}
+
+TEST(FaultInjectionInvariants, ChildAllocationEntryPointsSweepMmapFailures)
+{
+    constexpr std::size_t kMaxFault = 32;
+    for (std::size_t k = 0; k <= kMaxFault; ++k)
+    {
+        SCOPED_TRACE(k);
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{2 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{1 << 20});
+        const memory_stats_t before = root.stats();
+
+        const auto op =
+            [&](std::size_t fault_at) noexcept -> std::expected<std::byte*, memory_error_t>
+        {
+            const fault_guard_t guard(fault_at);
+            switch (fault_at % 6u)
+            {
+            case 0:
+                return net.try_allocate(64, 16);
+            case 1:
+                return net.try_allocate(20 << 10, 4096);
+            case 2:
+                return mem.try_allocate(64, 16);
+            case 3:
+                return mem.try_allocate(64, 16, secret_t{});
+            case 4:
+                return try_alloc(scope, 128 << 10, 65536);
+            default:
+                return scope.try_allocate(64, 16, secret_t{});
+            }
+        };
+
+        const auto r = op(k);
+        expect_reconciled(root);
+        if (!r.has_value())
+        {
+            EXPECT_TRUE(is_budget_error(r.error()));
+            EXPECT_EQ(root.stats().bytes_in_use, before.bytes_in_use);
+        }
+    }
+}
+
+TEST(FaultInjectionInvariants, SweepFaultsDuringDeallocationResetCloseAndShutdown)
+{
+    for (std::size_t k = 0; k <= 24; ++k)
+    {
+        SCOPED_TRACE(k);
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{2 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{1 << 20});
+        const auto a = net.try_allocate(64, 16);
+        const auto b = net.try_allocate(20 << 10, 4096);
+        const auto c = scope.try_allocate(128 << 10, 16);
+        const auto d = scope.try_allocate(64, 16, secret_t{});
+        ASSERT_TRUE(a.has_value());
+        ASSERT_TRUE(b.has_value());
+        ASSERT_TRUE(c.has_value());
+        ASSERT_TRUE(d.has_value());
+        {
+            const fault_guard_t guard(k);
+            (void)try_dealloc(net, *a, 64, 16);
+            (void)try_dealloc(net, *b, 20 << 10, 4096);
+            (void)scope.reset();
+            (void)net.try_deallocate(*a, 64, 16);
+            (void)try_dealloc(scope, *c, 128 << 10, 16);
+            (void)try_dealloc(scope, *d, 64, 16);
+        }
+        expect_reconciled(root);
+        root.close();
+        expect_reconciled(root);
+    }
+}
+
+TEST(FaultInjectionInvariants, SweepFaultsDuringHelpersAndQueueOperations)
+{
+    for (std::size_t k = 0; k <= 16; ++k)
+    {
+        SCOPED_TRACE(k);
+        process_memory_t<thread_safe_t> root(small_config());
+        {
+            const fault_guard_t guard(k);
+            const auto unique = allocate_unique<std::byte>(root);
+            const auto secret_unique = allocate_unique<std::byte>(root, secret_t{});
+            if (!unique.has_value())
+            {
+                EXPECT_TRUE(is_budget_error(unique.error()));
+            }
+            if (!secret_unique.has_value())
+            {
+                EXPECT_TRUE(is_budget_error(secret_unique.error()));
+            }
+            spsc_chunk_queue_t<lock_free_t> queue(root);
+            std::array<std::byte, 64> payload{};
+            const segment_t seg{payload.data(), payload.size(), 1, segment_origin_t::root_chunk,
+                                &spsc_noop_release};
+            if (queue.push(seg).has_value())
+            {
+                const auto popped = queue.pop();
+                ASSERT_TRUE(popped.has_value());
+            }
+        }
+        expect_reconciled(root);
+    }
+}
+
+TEST(FaultInjectionInvariants, ChildInitGrowthSweepCoversAbortPoints)
+{
+    constexpr std::size_t kOwnersToExhaust = 10;
+    auto probe_child_mmaps = [](detail::core_owner_kind_t kind) noexcept -> std::size_t
+    {
+        for (std::size_t k = 0; k < 32; ++k)
+        {
+            detail_root_guard_t root(small_config());
+            std::vector<detail::core_handle_t> warm(kOwnersToExhaust);
+            for (auto& child : warm)
+            {
+                EXPECT_TRUE(detail::core_init_checked<thread_safe_t>(child, small_config(), &child,
+                                                                     "warm", 0, kind, &root.handle)
+                                .has_value());
+            }
+            detail::core_handle_t child{};
+            const bool ok = [&]() noexcept -> bool
+            {
+                const fault_guard_t guard(k);
+                return detail::core_init_checked<thread_safe_t>(child, small_config(), &child,
+                                                                "probe", 0, kind, &root.handle)
+                    .has_value();
+            }();
+            if (ok)
+            {
+                detail::core_unregister(child);
+                for (auto& warm_child : warm)
+                {
+                    detail::core_unregister(warm_child);
+                }
+                return k;
+            }
+            for (auto& warm_child : warm)
+            {
+                detail::core_unregister(warm_child);
+            }
+        }
+        return 0;
+    };
+
+    const std::size_t region_success = probe_child_mmaps(detail::core_owner_kind_t::region);
+    const std::size_t thread_success = probe_child_mmaps(detail::core_owner_kind_t::thread);
+    const std::size_t scope_success = probe_child_mmaps(detail::core_owner_kind_t::scope);
+    ASSERT_GT(region_success, 0u);
+    ASSERT_GT(thread_success, 0u);
+    ASSERT_GT(scope_success, 0u);
+
+    for (std::size_t k = 0; k < region_success; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                std::vector<region_t<thread_safe_t>*> warm;
+                for (std::size_t i = 0; i < kOwnersToExhaust; ++i)
+                {
+                    warm.push_back(&root.region("warm", budget_t{0}));
+                }
+                const fault_guard_t guard(k);
+                (void)root.region("overflow", budget_t{0});
+            },
+            ".*");
+    }
+    for (std::size_t k = 0; k < thread_success; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                std::vector<region_t<thread_safe_t>*> warm;
+                for (std::size_t i = 0; i < kOwnersToExhaust; ++i)
+                {
+                    warm.push_back(&root.region("warm", budget_t{0}));
+                }
+                auto& net = *warm[0];
+                const fault_guard_t guard(k);
+                (void)net.thread<single_thread_t>();
+            },
+            ".*");
+    }
+    for (std::size_t k = 0; k < scope_success; ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_DEATH(
+            {
+                process_memory_t<thread_safe_t> root(small_config());
+                auto& net = root.region("network", budget_t{0});
+                auto mem = net.thread<single_thread_t>();
+                std::vector<region_t<thread_safe_t>*> warm;
+                for (std::size_t i = 0; i + 2 < kOwnersToExhaust; ++i)
+                {
+                    warm.push_back(&root.region("warm", budget_t{0}));
+                }
+                const fault_guard_t guard(k);
+                (void)mem.scope(budget_t{0});
+            },
+            ".*");
+    }
+}
+
+TEST(DetailCoreInvariants, ErrorPrecedenceAndBoundaryCases)
+{
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        expect_error(root.try_allocate(64, 0), memory_error_t::alignment_unsupported);
+        expect_error(root.try_allocate(64, 3), memory_error_t::alignment_unsupported);
+        expect_error(root.try_allocate(std::numeric_limits<std::size_t>::max(), 16),
+                     memory_error_t::alignment_unsupported);
+        expect_error(root.try_allocate(std::numeric_limits<std::size_t>::max() - 2000, 16),
+                     memory_error_t::exhausted);
+        expect_error(root.try_deallocate(nullptr, 64, 16), memory_error_t::foreign_pointer);
+        std::pmr::memory_resource& pmr = root;
+        expect_error(detail::try_deallocate(pmr, nullptr, 64, 16), memory_error_t::foreign_pointer);
+        expect_reconciled(root);
+
+        std::byte dummy{};
+        expect_error(root.try_deallocate(&dummy, 16, 16), memory_error_t::foreign_pointer);
+        root.close();
+        expect_error(root.try_allocate(64, 16), memory_error_t::shut_down);
+    }
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        const auto live = root.try_allocate(64, 16);
+        ASSERT_TRUE(live.has_value());
+        root.shutdown();
+        expect_error(root.try_allocate(64, 16), memory_error_t::shut_down);
+        expect_error(root.try_deallocate(*live, 64, 16), memory_error_t::shut_down);
+        expect_reconciled(root);
+    }
+    {
+        detail_root_guard_t root(small_config());
+        expect_error(detail::core_scope_reset(root.handle), memory_error_t::invalid_config);
+        detail::core_handle_t child{};
+        expect_error(
+            detail::core_init_checked<thread_safe_t>(child, small_config(), &child, "orphan", 0,
+                                                     detail::core_owner_kind_t::region, nullptr),
+            memory_error_t::invalid_config);
+        EXPECT_NE(detail::core_thread_token(), 0u);
+        EXPECT_FALSE(detail::core_check_parent_epoch(root.handle));
+        EXPECT_FALSE(detail::core_is_secret_address(root.handle, nullptr));
+        const std::array<std::byte, 256> storage{};
+        detail::core_register_secret_range(root.handle, nullptr, storage.data());
+        detail::core_register_secret_range(root.handle, storage.data() + 32, storage.data() + 64);
+        EXPECT_TRUE(detail::core_is_secret_address(root.handle, storage.data() + 40));
+        EXPECT_FALSE(detail::core_is_secret_address(root.handle, storage.data() + 100));
+        detail::core_unregister_secret_range(root.handle, storage.data() + 32, storage.data() + 64);
+        EXPECT_FALSE(detail::core_is_secret_address(root.handle, storage.data() + 40));
+    }
+    {
+        g_handler_calls = 0;
+        g_handler_want = std::numeric_limits<std::size_t>::max();
+        g_handler_budget_left = std::numeric_limits<std::size_t>::max();
+        memory_config_t tiny = small_config();
+        tiny.chunk_bytes = 4096;
+        tiny.small_threshold = 1024;
+        tiny.medium_threshold = 2048;
+        tiny.large_pool_max = 4096;
+        tiny.max_rss_bytes = 4096;
+        tiny.on_exhausted = &rejecting_handler;
+        detail::core_handle_t handle{};
+        expect_error(detail::core_init_checked<thread_safe_t>(handle, tiny, &handle, "tiny", 0,
+                                                              detail::core_owner_kind_t::root,
+                                                              nullptr),
+                     memory_error_t::invalid_config);
+        EXPECT_EQ(g_handler_calls, 1u);
+        EXPECT_EQ(g_handler_want, 0u);
+    }
+    {
+        detail_root_guard_t root(small_config());
+        detail::core_handle_t scope{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(
+                        scope, small_config(), &scope, "scope", 0, detail::core_owner_kind_t::scope,
+                        &root.handle)
+                        .has_value());
+        EXPECT_TRUE(detail::core_check_parent_epoch(scope));
+        scope.identity.parent_epoch = 0;
+        EXPECT_FALSE(detail::core_check_parent_epoch(scope));
+        detail::core_unregister(scope);
+    }
+}
+
+TEST(DetailCoreInvariants, TinyScopeBudgetAndDedicatedBumpFaults)
+{
+    for (std::size_t k = 0; k <= 4; ++k)
+    {
+        SCOPED_TRACE(k);
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{1 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{64});
+        {
+            const fault_guard_t guard(k);
+            const auto small = scope.try_allocate(128, 16);
+            EXPECT_FALSE(small.has_value());
+        }
+        expect_reconciled(root);
+        const auto tiny = scope.try_allocate(32, 16);
+        ASSERT_TRUE(tiny.has_value());
+        EXPECT_TRUE(scope.try_deallocate(*tiny, 32, 16).has_value());
+        expect_reconciled(root);
+    }
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{2 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{2 << 20});
+        const memory_stats_t before = root.stats();
+        {
+            const fault_guard_t guard(0);
+            expect_error(try_alloc(scope, 128 << 10, 65536), memory_error_t::exhausted);
+        }
+        EXPECT_EQ(root.stats().bytes_in_use, before.bytes_in_use);
+        expect_reconciled(root);
+        const auto ok = try_alloc(scope, 128 << 10, 65536);
+        ASSERT_TRUE(ok.has_value());
+        expect_aligned(*ok, 65536);
+        expect_reconciled(root);
+    }
+}
+
+TEST(DetailCoreInvariants, StaleScopeRecordAndUninitializedReset)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    auto& net = root.region("network", budget_t{1 << 20});
+    auto mem = net.thread<single_thread_t>();
+    auto scope = mem.scope(budget_t{1 << 20});
+    const auto stale = scope.try_allocate(64, 16, secret_t{});
+    ASSERT_TRUE(stale.has_value());
+    ASSERT_TRUE(scope.reset().has_value());
+    expect_error(scope.try_deallocate(*stale, 64, 16), memory_error_t::foreign_pointer);
+    expect_reconciled(root);
+
+#ifndef MICRO_MEMORY_DEBUG
+    root.shutdown();
+    expect_error(scope.reset(), memory_error_t::invalid_config);
+#endif
+}
+
+alignas(65536) std::array<std::byte, 4096> g_secret_handler_bytes{};
+
+auto secret_no_release_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_secret_handler_bytes.data(), g_secret_handler_bytes.size(), 65536,
+                     segment_origin_t::handler_supplied, nullptr};
+}
+
+TEST(DetailCoreInvariants, SecretHandlerSegmentWipedOnShutdown)
+{
+    g_secret_handler_bytes.fill(std::byte{0xA5});
+    memory_config_t cfg = small_config();
+    cfg.max_rss_bytes = 1 << 20;
+    cfg.on_exhausted = &secret_no_release_handler;
+    {
+        process_memory_t<thread_safe_t> root(cfg);
+        const auto p = root.try_allocate(4 << 20, 65536, secret_t{});
+        ASSERT_TRUE(p.has_value());
+        EXPECT_EQ(*p, g_secret_handler_bytes.data());
+    }
+    for (std::byte b : g_secret_handler_bytes)
+    {
+        EXPECT_EQ(b, std::byte{0});
+    }
+}
+
+TEST(DetailCoreInvariants, UnregisterScopeWithLiveBumpCharge)
+{
+    process_memory_t<thread_safe_t> root(small_config());
+    detail_root_guard_t detail_root(small_config());
+    detail::core_handle_t scope{};
+    ASSERT_TRUE(detail::core_init_checked<single_thread_t>(scope, small_config(), &scope, "scope",
+                                                           0, detail::core_owner_kind_t::scope,
+                                                           &detail_root.handle)
+                    .has_value());
+    const auto live = detail::core_allocate(scope, 64, 16, false);
+    ASSERT_TRUE(live.has_value());
+    EXPECT_TRUE(detail::core_check_reconciliation(detail_root.handle));
+    detail::core_unregister(scope);
+    EXPECT_TRUE(detail::core_check_reconciliation(detail_root.handle));
+}
+
+TEST(HelpersInvariants, PmrDispatchAbortsAndGuardBoundaries)
+{
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(small_config());
+            std::pmr::memory_resource& res = root;
+            const fault_guard_t guard(0);
+            (void)res.allocate(64, 16);
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(small_config());
+            std::byte foreign{};
+            std::pmr::memory_resource& res = root;
+            res.deallocate(&foreign, 16, 16);
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(small_config());
+            std::pmr::memory_resource& res = root;
+            std::byte foreign{};
+            detail::allocation_guard guard(&res, &foreign, 16, 16);
+        },
+        ".*");
+
+    {
+        detail::lifecycle_guard_t<
+            process_memory_t<thread_safe_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<thread_safe_t>>::cleanup>
+            empty(nullptr);
+        detail::handle_guard_t<detail::guard_kind_t::thread> unmoved;
+        auto moved = std::move(unmoved);
+        const auto& const_moved = moved;
+        EXPECT_FALSE(const_moved.handle().initialized);
+        detail::handle_guard_t<detail::guard_kind_t::scope> unmoved_scope;
+        auto moved_scope = std::move(unmoved_scope);
+        const auto& const_scope = moved_scope;
+        EXPECT_FALSE(const_scope.handle().initialized);
+    }
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        std::array<std::byte, 64> payload{};
+        {
+            spsc_chunk_queue_t<lock_free_t> queue(root);
+            const segment_t seg{payload.data(), payload.size(), 1, segment_origin_t::root_chunk,
+                                nullptr};
+            ASSERT_TRUE(queue.push(seg).has_value());
+        }
+        expect_reconciled(root);
+    }
+}
+
+TEST(ConfigInvariants, SmallRssRejectionAndLockFreeRegionContention)
+{
+    {
+        g_handler_calls = 0;
+        memory_config_t cfg = small_config();
+        cfg.max_rss_bytes = 4096;
+        cfg.on_exhausted = &rejecting_handler;
+        detail::core_handle_t handle{};
+        expect_error(detail::core_init_checked<single_thread_t>(handle, cfg, &handle, "small", 0,
+                                                                detail::core_owner_kind_t::root,
+                                                                nullptr),
+                     memory_error_t::invalid_config);
+        EXPECT_EQ(g_handler_calls, 1u);
+    }
+    EXPECT_DEATH(
+        {
+            process_memory_t<lock_free_t> root(small_config());
+            std::vector<std::thread> workers;
+            for (std::size_t i = 0; i < 12; ++i)
+            {
+                workers.emplace_back(
+                    [&]()
+                    {
+                        for (std::size_t j = 0; j < 64; ++j)
+                        {
+                            (void)root.region("contended", budget_t{0});
+                        }
+                    });
+            }
+            for (auto& worker : workers)
+            {
+                worker.join();
+            }
+        },
+        ".*");
+}
+
+namespace
+{
+
+auto tight_chunk_config() noexcept -> memory_config_t
+{
+    memory_config_t cfg = small_config();
+    cfg.chunk_bytes = 16 << 10;
+    cfg.small_threshold = 256;
+    cfg.medium_threshold = 1024;
+    cfg.large_pool_max = 16 << 10;
+    cfg.slabs_per_class = 1;
+    cfg.thread_cache_cap = 8;
+    return cfg;
+}
+
+} // namespace
+
+TEST(DetailCoreInvariants, SlabDetachCachedChunkAndActiveSlabUnlink)
+{
+    const memory_config_t cfg = tight_chunk_config();
+    detail_root_guard_t root(cfg);
+    auto& handle = root.handle;
+    auto& state = *handle.root;
+
+    // Three large-pool chunks cached in the generic pool: unmapping the middle
+    // cached chunk exercises unlink_cached_chunk with prev_cached != kNoIndex.
+    std::vector<std::byte*> dedicated;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const auto p = detail::core_allocate(handle, 16 << 10, 16, false);
+        ASSERT_TRUE(p.has_value());
+        dedicated.push_back(*p);
+    }
+    for (std::byte* p : dedicated)
+    {
+        EXPECT_TRUE(detail::core_deallocate(handle, p, 16 << 10, 16).has_value());
+    }
+    auto& generic = detail::checked_at(state.arrays.pools, state.arrays.pools.used - 1);
+    ASSERT_NE(generic.cached_head, detail::kNoIndex);
+    std::size_t cached_middle = detail::kNoIndex;
+    std::size_t cached_cursor = generic.cached_head;
+    std::size_t cached_prev = detail::kNoIndex;
+    while (cached_cursor != detail::kNoIndex)
+    {
+        if (cached_prev != detail::kNoIndex && cached_middle == detail::kNoIndex)
+        {
+            cached_middle = cached_cursor;
+        }
+        cached_prev = cached_cursor;
+        cached_cursor = detail::checked_at(state.arrays.chunks, cached_cursor).links.next_cached;
+    }
+    ASSERT_NE(cached_middle, detail::kNoIndex);
+    detail::core_munmap(state, cached_middle);
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    // A second chunk prepends its slabs to the active list, so freeing the
+    // earlier partially-used slab exercises unlink_active_slab with
+    // prev_active != kNoIndex.
+    std::vector<std::byte*> live;
+    for (std::size_t i = 0; i < 32; ++i)
+    {
+        const auto p = detail::core_allocate(handle, 16, 16, false);
+        ASSERT_TRUE(p.has_value());
+        live.push_back(*p);
+    }
+    for (std::size_t i = 0; i < 300; ++i)
+    {
+        const auto p = detail::core_allocate(handle, 16, 16, false);
+        ASSERT_TRUE(p.has_value());
+        live.push_back(*p);
+    }
+    for (std::size_t i = 0; i < 32; ++i)
+    {
+        EXPECT_TRUE(detail::core_deallocate(handle, live[i], 16, 16).has_value());
+        live[i] = nullptr;
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    for (std::byte* p : live)
+    {
+        if (p != nullptr)
+        {
+            (void)detail::core_deallocate(handle, p, 16, 16);
+        }
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+}
+
+TEST(DetailCoreInvariants, SegmentAndBucketArrayGrowthWithFaultInjection)
+{
+    const memory_config_t cfg = small_config();
+    detail_root_guard_t root(cfg);
+    auto& handle = root.handle;
+    auto& state = *handle.root;
+
+    std::vector<std::byte*> live;
+    for (std::size_t i = 0; i < 80; ++i)
+    {
+        const auto p = detail::core_allocate(handle, 4096, 16, false);
+        ASSERT_TRUE(p.has_value()) << "i=" << i;
+        live.push_back(*p);
+    }
+    // Free every third segment so unlink_bucket_segment links through prev.
+    for (std::size_t i = 0; i < live.size(); i += 3)
+    {
+        EXPECT_TRUE(detail::core_deallocate(handle, live[i], 4096, 16).has_value());
+        live[i] = nullptr;
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    // Distinct large want sizes grow the large bucket hash table.
+    std::vector<std::byte*> distinct;
+    for (std::size_t want = 8192; want <= 65536; want += 4096)
+    {
+        const auto p = detail::core_allocate(handle, want, 16, false);
+        ASSERT_TRUE(p.has_value()) << "want=" << want;
+        distinct.push_back(*p);
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+    for (std::byte* p : distinct)
+    {
+        EXPECT_TRUE(detail::core_deallocate(handle, p, 4096, 16).has_value());
+    }
+    for (std::byte* p : live)
+    {
+        if (p != nullptr)
+        {
+            EXPECT_TRUE(detail::core_deallocate(handle, p, 4096, 16).has_value());
+        }
+    }
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+}
+
+TEST(FaultInjectionInvariants, SegmentBucketAndChunkGrowthFaults)
+{
+    for (std::size_t k = 0; k <= 4; ++k)
+    {
+        SCOPED_TRACE(k);
+        detail_root_guard_t root(small_config());
+        auto& handle = root.handle;
+        auto& state = *handle.root;
+        std::vector<std::byte*> live;
+        for (std::size_t i = 0; i < 80; ++i)
+        {
+            const auto p = detail::core_allocate(handle, 20 << 10, 16, false);
+            ASSERT_TRUE(p.has_value()) << "i=" << i;
+            live.push_back(*p);
+        }
+        // Force the free segment stack empty so the next large allocation must
+        // grow both the segment array and the free-index stack.
+        state.arrays.free_segments.used = 0;
+        const std::size_t expected_calls = fault_mmap_calls();
+        {
+            const fault_guard_t guard(k);
+            const auto r = detail::core_allocate(handle, 20 << 10, 16, false);
+            if (r.has_value())
+            {
+                live.push_back(*r);
+            }
+            else
+            {
+                EXPECT_EQ(r.error(), memory_error_t::exhausted);
+                EXPECT_GE(fault_mmap_calls(), expected_calls + k + 1u);
+            }
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(handle));
+        for (std::byte* p : live)
+        {
+            EXPECT_TRUE(detail::core_deallocate(handle, p, 20 << 10, 16).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(handle));
+    }
+
+    // Dedicated chunk index exhaustion: eight live dedicated chunks consume the
+    // initial free_chunks stack, so the next dedicated mmap needs stack growth.
+    for (std::size_t k = 0; k <= 2; ++k)
+    {
+        SCOPED_TRACE(k);
+        memory_config_t cfg = small_config();
+        cfg.max_rss_bytes = 16 << 20;
+        detail_root_guard_t root(cfg);
+        std::vector<std::byte*> live;
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            const auto p = detail::core_allocate(root.handle, 64 << 10, 4096, false);
+            ASSERT_TRUE(p.has_value()) << "i=" << i;
+            live.push_back(*p);
+        }
+        ASSERT_EQ(root.handle.root->arrays.free_chunks.used, 0u);
+        {
+            const fault_guard_t guard(k);
+            const auto r = detail::core_allocate(root.handle, 64 << 10, 4096, false);
+            if (!r.has_value())
+            {
+                EXPECT_EQ(r.error(), memory_error_t::exhausted);
+            }
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        for (std::byte* p : live)
+        {
+            EXPECT_TRUE(detail::core_deallocate(root.handle, p, 64 << 10, 4096).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+TEST(FaultInjectionInvariants, RecordTableRehashFailureSweep)
+{
+    for (std::size_t k = 0; k <= 2; ++k)
+    {
+        SCOPED_TRACE(k);
+        detail_root_guard_t root(small_config());
+        std::vector<std::byte*> live;
+        for (std::size_t i = 0; i < 44; ++i)
+        {
+            const auto p = detail::core_allocate(root.handle, 64, 16, false);
+            ASSERT_TRUE(p.has_value()) << "i=" << i;
+            live.push_back(*p);
+        }
+        ASSERT_EQ(root.handle.root->arrays.records.capacity, 64u);
+        {
+#ifndef MICRO_MEMORY_DEBUG
+            // In debug builds the side-table allocation registry rehashes on
+            // the same allocation, where a failed mmap is fatal by contract.
+            const fault_guard_t guard(k);
+#endif
+            const auto r = detail::core_allocate(root.handle, 64, 16, false);
+            if (r.has_value())
+            {
+                live.push_back(*r);
+            }
+#ifndef MICRO_MEMORY_DEBUG
+            else
+            {
+                EXPECT_EQ(r.error(), memory_error_t::exhausted);
+                EXPECT_GE(fault_mmap_calls(), k + 1u);
+            }
+#endif
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        for (std::byte* p : live)
+        {
+            EXPECT_TRUE(detail::core_deallocate(root.handle, p, 64, 16).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+alignas(65536) std::array<std::byte, 4096> g_duplicate_handler_bytes{};
+std::size_t g_duplicate_handler_releases = 0;
+
+auto duplicate_handler_release(segment_t& seg) noexcept -> void
+{
+    ++g_duplicate_handler_releases;
+    seg.data = nullptr;
+}
+
+auto duplicate_handler(std::size_t, std::size_t, std::size_t) noexcept
+    -> std::expected<segment_t, memory_error_t>
+{
+    return segment_t{g_duplicate_handler_bytes.data(), g_duplicate_handler_bytes.size(), 65536,
+                     segment_origin_t::handler_supplied, &duplicate_handler_release};
+}
+
+TEST(DetailCoreInvariants, CarveLargeChunkTooSmallAndDuplicateHandlerSegment)
+{
+    {
+        memory_config_t cfg = small_config();
+        cfg.chunk_bytes = 32 << 10;
+        cfg.small_threshold = 1024;
+        cfg.medium_threshold = 2048;
+        cfg.large_pool_max = 32 << 10;
+        detail_root_guard_t root(cfg);
+        auto& handle = root.handle;
+        detail::core_handle_t scope{};
+        ASSERT_TRUE(detail::core_init_checked<single_thread_t>(
+                        scope, cfg, &scope, "scope", 0, detail::core_owner_kind_t::scope, &handle)
+                        .has_value());
+        const auto bump = detail::core_allocate(scope, 9000, 8192, false);
+        ASSERT_TRUE(bump.has_value());
+        detail::core_unregister(scope);
+        auto& state = *handle.root;
+        const std::size_t generic_pool = state.arrays.pools.used - 1;
+        ASSERT_NE(detail::checked_at(state.arrays.pools, generic_pool).cached_head,
+                  detail::kNoIndex);
+        std::size_t cursor = detail::checked_at(state.arrays.pools, generic_pool).cached_head;
+        while (cursor != detail::kNoIndex)
+        {
+            const std::size_t next =
+                detail::checked_at(state.arrays.chunks, cursor).links.next_cached;
+            if (detail::checked_at(state.arrays.chunks, cursor).mapping.bytes >= (24 << 10))
+            {
+                detail::core_munmap(state, cursor);
+            }
+            cursor = next;
+        }
+        const std::size_t cached = detail::checked_at(state.arrays.pools, generic_pool).cached_head;
+        ASSERT_NE(cached, detail::kNoIndex);
+        EXPECT_LT(
+            detail::checked_at(state.arrays.chunks,
+                               detail::checked_at(state.arrays.pools, generic_pool).cached_head)
+                .mapping.bytes,
+            24 << 10);
+        // A cached sub-24 KiB chunk is reused for a 24 KiB large request whose
+        // carve_large_chunk finds zero segments; the chunk is then unmapped.
+        // The cached 20 KiB chunk cannot hold a 24 KiB segment: carve_large_chunk
+        // rejects it and unmaps the chunk before the dedicated fallback runs.
+        const auto large = detail::core_allocate(handle, 24 << 10, 16, false);
+        EXPECT_TRUE(large.has_value() || large.error() == memory_error_t::exhausted);
+        EXPECT_TRUE(detail::core_check_reconciliation(handle));
+    }
+    {
+        g_duplicate_handler_releases = 0;
+        memory_config_t cfg = small_config();
+        cfg.on_exhausted = &duplicate_handler;
+        detail_root_guard_t root(cfg);
+        auto& state = *root.handle.root;
+        state.config.max_rss_bytes = state.counters.metadata_bytes + (32 << 10);
+        detail::core_handle_t net{};
+        ASSERT_TRUE(detail::core_init_checked<thread_safe_t>(
+                        net, cfg, &net, "net", 0, detail::core_owner_kind_t::region, &root.handle)
+                        .has_value());
+        const auto first = detail::core_allocate(net, 1, 65536, false);
+        ASSERT_TRUE(first.has_value());
+        // A second live allocation maps to the same handler buffer, exercising
+        // the existing-record replacement path. Debug reconciliation rejects
+        // the duplicate live pointer's self-linked owner record.
+#ifndef MICRO_MEMORY_DEBUG
+        const auto second = detail::core_allocate(net, 1, 65536, false);
+        ASSERT_TRUE(second.has_value());
+        EXPECT_EQ(*second, *first);
+        EXPECT_TRUE(detail::core_deallocate(net, *second, 1, 65536).has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+        detail::core_unregister(net);
+#else
+        EXPECT_DEATH(
+            {
+                detail_root_guard_t death_root(cfg);
+                auto& death_state = *death_root.handle.root;
+                death_state.config.max_rss_bytes = death_state.counters.metadata_bytes + (32 << 10);
+                detail::core_handle_t death_net{};
+                EXPECT_TRUE(detail::core_init_checked<thread_safe_t>(
+                                death_net, cfg, &death_net, "net", 0,
+                                detail::core_owner_kind_t::region, &death_root.handle)
+                                .has_value());
+                const auto p1 = detail::core_allocate(death_net, 1, 65536, false);
+                EXPECT_TRUE(p1.has_value());
+                (void)detail::core_allocate(death_net, 1, 65536, false);
+            },
+            ".*");
+        detail::core_unregister(net);
+#endif
+    }
+}
+
+TEST(DetailCoreInvariants, ForgedDetachChunkAndSecretSlotGrowthAbort)
+{
+    const memory_config_t cfg = tight_chunk_config();
+    detail_root_guard_t root(cfg);
+    auto& handle = root.handle;
+    auto& state = *handle.root;
+    const auto p = detail::core_allocate(handle, 16, 16, false);
+    ASSERT_TRUE(p.has_value());
+    std::size_t chunk_index = detail::kNoIndex;
+    for (std::size_t i = 0; i < state.arrays.chunks.capacity; ++i)
+    {
+        if (detail::checked_at(state.arrays.chunks, i).links.active)
+        {
+            chunk_index = i;
+            break;
+        }
+    }
+    ASSERT_NE(chunk_index, detail::kNoIndex);
+    auto& chunk = detail::checked_at(state.arrays.chunks, chunk_index);
+    chunk.layout.empty_slabs = chunk.layout.slab_count - 1u;
+    // Start the detach at the middle slab so unlink_active_slab sees a
+    // predecessor in the pool's active slab list.
+    chunk.layout.slab_head =
+        detail::checked_at(state.arrays.slabs, chunk.layout.slab_head).chunk_next;
+    EXPECT_TRUE(detail::core_deallocate(handle, *p, 16, 16).has_value());
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    // Secret chunks unregister their secret address range on detach.
+    const auto secret = detail::core_allocate(handle, 64, 16, true);
+    ASSERT_TRUE(secret.has_value());
+    std::size_t secret_chunk = detail::kNoIndex;
+    for (std::size_t i = 0; i < state.arrays.chunks.capacity; ++i)
+    {
+        if (detail::checked_at(state.arrays.chunks, i).links.active &&
+            detail::checked_at(state.arrays.chunks, i).mapping.secret)
+        {
+            secret_chunk = i;
+            break;
+        }
+    }
+    ASSERT_NE(secret_chunk, detail::kNoIndex);
+    auto& secret_ch = detail::checked_at(state.arrays.chunks, secret_chunk);
+    secret_ch.layout.empty_slabs = secret_ch.layout.slab_count - 1u;
+    EXPECT_TRUE(detail::core_deallocate(handle, *secret, 64, 16).has_value());
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t secret_root(small_config());
+            const auto secret = detail::core_allocate(secret_root.handle, 64, 16, true);
+            EXPECT_TRUE(secret.has_value());
+            auto& slots = secret_root.handle.root->arrays.secret_slots;
+            slots.capacity = slots.used;
+            const fault_guard_t guard(0);
+            (void)detail::core_deallocate(secret_root.handle, *secret, 64, 16);
+        },
+        ".*");
+    EXPECT_DEATH(
+        {
+            memory_config_t cfg = small_config();
+            cfg.small_threshold = 1024;
+            cfg.medium_threshold = 2048;
+            detail_root_guard_t root(cfg);
+            std::vector<std::byte*> live;
+            for (std::size_t i = 0; i < 20; ++i)
+            {
+                const auto p = detail::core_allocate(root.handle, 4096, 16, false);
+                EXPECT_TRUE(p.has_value());
+                live.push_back(*p);
+            }
+            for (std::byte* p : live)
+            {
+                EXPECT_TRUE(detail::core_deallocate(root.handle, p, 4096, 16).has_value());
+            }
+            root.handle.root->arrays.free_chunks.used =
+                root.handle.root->arrays.free_chunks.capacity;
+            const fault_guard_t guard(0);
+            detail::core_munmap(*root.handle.root, 0);
+        },
+        ".*");
+}
+
+TEST(DetailCoreInvariants, BucketPrevSegmentAndCarveSegmentIndexFault)
+{
+    memory_config_t large_cfg = small_config();
+    large_cfg.small_threshold = 1024;
+    large_cfg.medium_threshold = 2048;
+    {
+        detail_root_guard_t root(large_cfg);
+        std::vector<std::byte*> live;
+        for (std::size_t i = 0; i < 20; ++i)
+        {
+            const auto p = detail::core_allocate(root.handle, 4096, 16, false);
+            ASSERT_TRUE(p.has_value());
+            live.push_back(*p);
+        }
+        // Interleave chunks in the bucket free list so detach_bucket_segments
+        // encounters a segment with a non-head predecessor.
+        const std::array<std::size_t, 20> order{0,  1,  2,  3,  4,  5,  6,  7,  8,  9,
+                                                10, 11, 12, 13, 16, 14, 17, 15, 18, 19};
+        for (std::size_t idx : order)
+        {
+            EXPECT_TRUE(detail::core_deallocate(root.handle, live[idx], 4096, 16).has_value());
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    for (std::size_t k = 0; k <= 1; ++k)
+    {
+        SCOPED_TRACE(k);
+        detail_root_guard_t root(large_cfg);
+        auto& state = *root.handle.root;
+        // One free segment index is available; carving a 64 KiB chunk creates
+        // sixteen segments, so the second index allocation must grow the table.
+        state.arrays.free_segments.used = 1;
+        {
+            const fault_guard_t guard(k);
+            (void)detail::core_allocate(root.handle, 4096, 16, false);
+        }
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+}
+
+TEST(DetailCoreInvariants, ClassSlabExceedsChunkAndHotCacheRejectsSmallBudget)
+{
+    {
+        memory_config_t cfg = small_config();
+        cfg.slabs_per_class = 9;
+        detail_root_guard_t root(cfg);
+        const auto p = detail::core_allocate(root.handle, 8192, 16, false);
+        ASSERT_TRUE(p.has_value());
+        EXPECT_TRUE(detail::core_deallocate(root.handle, *p, 8192, 16).has_value());
+        EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    }
+    {
+        process_memory_t<thread_safe_t> root(small_config());
+        auto& net = root.region("network", budget_t{1 << 20});
+        auto mem = net.thread<single_thread_t>();
+        auto scope = mem.scope(budget_t{8});
+        expect_error(scope.try_allocate(32, 16), memory_error_t::out_of_scope_budget);
+        expect_reconciled(root);
+        auto thread_scope = mem.scope(budget_t{1 << 20});
+        const auto stale = try_alloc(thread_scope, 16 << 10, 16);
+        ASSERT_TRUE(stale.has_value());
+        ASSERT_TRUE(thread_scope.reset().has_value());
+        expect_error(try_dealloc(thread_scope, *stale, 16 << 10, 16),
+                     memory_error_t::foreign_pointer);
+        expect_reconciled(root);
+    }
+}
+
+TEST(FaultInjectionInvariants, NestedScopeAndSideTableHandlerGrowthAborts)
+{
+    EXPECT_DEATH(
+        {
+            process_memory_t<thread_safe_t> root(small_config());
+            std::vector<region_t<thread_safe_t>*> warm;
+            for (std::size_t i = 0; i < 5; ++i)
+            {
+                warm.push_back(&root.region("warm", budget_t{0}));
+            }
+            auto mem = warm[0]->thread<single_thread_t>();
+            auto parent = mem.scope(budget_t{0});
+            const fault_guard_t guard(0);
+            scoped_memory_t<single_thread_t> nested(parent);
+            (void)nested.stats();
+        },
+        ".*");
+
+    EXPECT_DEATH(
+        {
+            detail_root_guard_t root(small_config());
+            std::vector<std::byte> storage(4096);
+            for (std::size_t i = 0; i < 179; ++i)
+            {
+                detail::side_table::register_handler_segment(
+                    root.handle, detail::side_table::handler_segment_registration_t{
+                                     .ptr = storage.data() + (i * 16),
+                                     .bytes = 16,
+                                     .release = &detail_handler_release});
+            }
+            const fault_guard_t guard(0);
+            detail::side_table::register_handler_segment(
+                root.handle, detail::side_table::handler_segment_registration_t{
+                                 .ptr = storage.data() + (179 * 16),
+                                 .bytes = 16,
+                                 .release = &detail_handler_release});
+        },
+        "side-table mmap failure: handler segment registration");
+}
+
+TEST(DetailSideTableInvariants, ZeroCapacityGrowthAndUnknownKeyBranches)
+{
+    detail_root_guard_t root(small_config());
+    auto& handle = root.handle;
+    auto& state = *handle.root;
+    std::array<std::byte, 512> storage{};
+
+    detail::side_table::register_secret_range(handle, storage.data() + 64, storage.data() + 128);
+    detail::side_table::register_secret_range(handle, storage.data() + 192, storage.data() + 256);
+    EXPECT_FALSE(detail::side_table::is_secret_range(handle, storage.data() + 16));
+    detail::side_table::unregister_secret_range(handle, storage.data() + 192, storage.data() + 256);
+    detail::side_table::unregister_secret_range(handle, storage.data() + 400, storage.data() + 448);
+    detail::core_handle_t detached{};
+    EXPECT_FALSE(detail::side_table::is_secret_range(detached, storage.data() + 80));
+
+    state.arrays.id_map.capacity = 0;
+    state.arrays.id_map.used = 0;
+    detail::side_table::register_resource(handle, &handle, 0);
+    EXPECT_TRUE(detail::side_table::check_thread_token(handle, &handle));
+    for (std::size_t i = 0; i < state.arrays.id_map.capacity; ++i)
+    {
+        detail::checked_at(state.arrays.id_map, i) = detail::id_entry_t{.tombstone = true};
+    }
+    state.arrays.id_map.used = 0;
+    EXPECT_TRUE(detail::side_table::check_thread_token(handle, &handle));
+
+    state.arrays.side_handlers.capacity = 0;
+    state.arrays.side_handlers.used = 0;
+    detail::side_table::register_handler_segment(
+        handle, detail::side_table::handler_segment_registration_t{
+                    .ptr = storage.data(), .bytes = 64, .release = &detail_handler_release});
+    detail::side_table::unregister_handler_segment(handle, storage.data());
+    detail::side_table::unregister_handler_segment(handle, storage.data() + 128);
+    segment_t unknown{.data = storage.data() + 128,
+                      .bytes = 64,
+                      .alignment = 16,
+                      .origin = segment_origin_t::handler_supplied,
+                      .release = &detail_handler_release};
+    detail::side_table::release_handler_segment(handle, unknown);
+    EXPECT_TRUE(detail::core_check_reconciliation(handle));
+
+    {
+        detail::lifecycle_guard_t<
+            process_memory_t<single_thread_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<single_thread_t>>::cleanup>
+            empty_single(nullptr);
+        detail::lifecycle_guard_t<
+            process_memory_t<lock_free_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<lock_free_t>>::cleanup>
+            empty_lock_free(nullptr);
+        detail::lifecycle_guard_t<region_t<thread_safe_t>,
+                                  &detail::lifecycle_cleanup_impl<region_t<thread_safe_t>>::cleanup>
+            empty_region(nullptr);
+    }
+    {
+        process_memory_t<single_thread_t> single(small_config());
+        single.shutdown();
+        detail::lifecycle_guard_t<
+            process_memory_t<single_thread_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<single_thread_t>>::cleanup>
+            armed_single(&single);
+    }
+    {
+        process_memory_t<lock_free_t> lock_free(small_config());
+        lock_free.shutdown();
+        detail::lifecycle_guard_t<
+            process_memory_t<lock_free_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<lock_free_t>>::cleanup>
+            armed_lock_free(&lock_free);
+    }
+    {
+        process_memory_t<thread_safe_t> safe(small_config());
+        safe.shutdown();
+        detail::lifecycle_guard_t<
+            process_memory_t<thread_safe_t>,
+            &detail::lifecycle_cleanup_impl<process_memory_t<thread_safe_t>>::cleanup>
+            armed_safe(&safe);
+    }
+}
+
+TEST(DetailCoreInvariants, ScopeEpochMismatchOnLiveRecord)
+{
+    detail_root_guard_t root(small_config());
+    detail::core_handle_t scope{};
+    ASSERT_TRUE(detail::core_init_checked<single_thread_t>(scope, small_config(), &scope, "scope",
+                                                           0, detail::core_owner_kind_t::scope,
+                                                           &root.handle)
+                    .has_value());
+    const auto stale = detail::core_allocate(scope, 16 << 10, 16, false);
+    ASSERT_TRUE(stale.has_value());
+    ASSERT_TRUE(detail::core_scope_reset(scope).has_value());
+    auto& state = *root.handle.root;
+    for (std::size_t i = 0; i < state.arrays.records.capacity; ++i)
+    {
+        auto& rec = detail::checked_at(state.arrays.records, i);
+        if (rec.occupied && rec.ptr == *stale)
+        {
+            rec.owner_epoch =
+                detail::checked_at(state.arrays.owners, scope.identity.owner_index).epoch;
+        }
+    }
+    expect_error(detail::core_deallocate(scope, *stale, 16 << 10, 16),
+                 memory_error_t::foreign_pointer);
+    EXPECT_TRUE(detail::core_check_reconciliation(root.handle));
+    detail::core_unregister(scope);
+}
+
 } // namespace micro::memory::invariants

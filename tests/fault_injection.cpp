@@ -48,3 +48,19 @@ extern "C" auto __wrap_mmap(void* addr, std::size_t length, int prot, int flags,
     }
     return __real_mmap(addr, length, prot, flags, fd, offset);
 }
+
+extern "C" auto __real_abort() noexcept -> void;
+
+#ifdef MICRO_TESTS_GCOV
+// Death-test children die via SIGABRT; flush gcov counters first so the
+// defensive abort branches are represented in the coverage report.
+extern "C" auto __gcov_dump() noexcept -> void;
+#endif
+
+extern "C" auto __wrap_abort() noexcept -> void
+{
+#ifdef MICRO_TESTS_GCOV
+    __gcov_dump();
+#endif
+    __real_abort();
+}

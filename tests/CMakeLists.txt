@@ -34,6 +34,10 @@ function(micro_add_test_target _name)
     target_compile_definitions(${_name} PRIVATE MICRO_TESTS_ASAN)
   endif()
 
+  if(CMAKE_CXX_FLAGS MATCHES "--coverage")
+    target_compile_definitions(${_name} PRIVATE MICRO_TESTS_GCOV)
+  endif()
+
   if(CMAKE_CXX_FLAGS MATCHES "fsanitize=" OR CMAKE_CXX_FLAGS MATCHES "--coverage")
     # Instrumented builds on shared CI runners cannot enforce wall-clock scaling
     # or stable absolute allocation layout; structural invariants still apply.
@@ -52,6 +56,7 @@ endfunction()
 micro_add_test_target(micro_tests fault_injection.cpp test_version.cpp test_memory.cpp)
 target_link_options(micro_tests PRIVATE
   $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=mmap>
+  $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wl,--wrap=abort>
 )
 
 # Annex §5: TSan on arm64 fails in gtest_discover_tests even natively.
