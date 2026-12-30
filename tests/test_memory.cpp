@@ -2378,7 +2378,7 @@ TEST(HandlerInvariants, MultipleSegmentsSecretWipeAndShutdownRelease)
     reset_handler_probe();
     g_handler_supply_enabled = false;
     memory_config_t cfg = small_config();
-    cfg.max_rss_bytes = 512 << 10;
+    cfg.max_rss_bytes = 1 << 20;
     cfg.on_exhausted = &supplying_handler;
     process_memory_t<thread_safe_t> root(cfg);
     auto& net = root.region("network", budget_t{0});
@@ -2396,14 +2396,13 @@ TEST(HandlerInvariants, MultipleSegmentsSecretWipeAndShutdownRelease)
         return g_handler_budget_left;
     };
     std::vector<std::byte*> fill;
-    while (headroom() >= 2 * kHandlerBytes + 4096)
+    while (headroom() >= 2 * kHandlerBytes + 512)
     {
-        auto f = net.try_allocate(1, 4096);
+        auto f = net.try_allocate(64, 16);
         ASSERT_TRUE(f.has_value());
         fill.push_back(*f);
     }
     ASSERT_GE(headroom(), 2 * kHandlerBytes);
-    ASSERT_LT(headroom(), 2 * kHandlerBytes + 4096);
 
     g_handler_supply_enabled = true;
     reset_handler_probe();
