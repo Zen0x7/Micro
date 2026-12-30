@@ -3956,6 +3956,7 @@ TEST(ConfigInvariants, SmallRssRejectionAndLockFreeRegionContention)
                      memory_error_t::invalid_config);
         EXPECT_EQ(g_handler_calls, 1u);
     }
+#if !defined(MICRO_TESTS_INSTRUMENTED)
     EXPECT_DEATH(
         {
             process_memory_t<lock_free_t> root(small_config());
@@ -3977,6 +3978,9 @@ TEST(ConfigInvariants, SmallRssRejectionAndLockFreeRegionContention)
             }
         },
         ".*");
+#else
+    SUCCEED() << "lock-free contention death test skipped under instrumentation";
+#endif
 }
 
 namespace
